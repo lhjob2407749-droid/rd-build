@@ -826,20 +826,33 @@ def build_deb_from_folder(version, binary_folder):
 
 
 def build_flutter_dmg(version, features):
+    target_triple = os.environ.get('MACOS_CARGO_TARGET', '').strip()
+    host_arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'x86_64'
+    if 'aarch64' in target_triple or 'arm64' in target_triple:
+        mac_arch = 'arm64'
+    elif 'x86_64' in target_triple:
+        mac_arch = 'x86_64'
+    else:
+        mac_arch = host_arch
+    target_flag = f'--target {target_triple} ' if target_triple else ''
+    out_dir = f'target/{target_triple}/release' if target_triple else 'target/release'
     if not skip_cargo:
         # set minimum osx build target, now is 10.14, which is the same as the flutter xcode project
         system2(
-            f'MACOSX_DEPLOYMENT_TARGET=10.14 cargo build --locked --features {features} --release')
+            f'MACOSX_DEPLOYMENT_TARGET=10.14 cargo build --locked {target_flag}--features {features} --release')
+    if target_triple:
+        os.makedirs('target/release', exist_ok=True)
+        system2(f'cp -f {out_dir}/liblibrustdesk.dylib target/release/liblibrustdesk.dylib')
+        system2(f'cp -f {out_dir}/service target/release/service')
     # copy dylib
     system2(
         "cp target/release/liblibrustdesk.dylib target/release/librustdesk.dylib")
     os.chdir('flutter')
-    # cargo builds a single-arch dylib for the host; restrict Xcode to the same arch
-    # so the universal-by-default ARCHS_STANDARD doesn't try to link a missing slice.
+    # Restrict Xcode to the target arch matching liblibrustdesk.dylib.
     # FLUTTER_XCODE_* env vars are forwarded to xcodebuild as build settings.
-    mac_arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'x86_64'
+    only_active = 'YES' if mac_arch == host_arch else 'NO'
     system2(
-        f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release')
+        f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH={only_active} flutter build macos --release')
     rel_dir = './build/macos/Build/Products/Release'
     app_path = os.path.join(rel_dir, 'hotplot.app')
     if not os.path.exists(app_path):

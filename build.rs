@@ -26,6 +26,7 @@ fn build_mac() {
     println!("cargo:rerun-if-changed={}", file);
 }
 
+#[cfg(windows)]
 fn build_manifest() {
     use std::io::Write;
     if std::env::var("PROFILE").unwrap() == "release" {
@@ -91,6 +92,7 @@ fn install_android_deps() {
 fn main() {
     hbb_common::gen_version();
     install_android_deps();
+    #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && cfg!(feature = "inline") {
         build_manifest();
     }
