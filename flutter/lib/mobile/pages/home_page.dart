@@ -43,6 +43,24 @@ class HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     initPages();
+    if (isAndroid &&
+        !bind.isOutgoingOnly() &&
+        bind.mainGetLocalOption(key: 'mobile-setup-done') == 'Y') {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _autoStartServer();
+      });
+    }
+  }
+
+  Future<void> _autoStartServer() async {
+    try {
+      await gFFI.serverModel.checkRequestNotificationPermission();
+      if (!gFFI.serverModel.isStart) {
+        await gFFI.serverModel.startService();
+      }
+    } catch (e) {
+      debugPrint('auto start server failed: $e');
+    }
   }
 
   void initPages() {
@@ -249,12 +267,12 @@ class WebHomePage extends StatelessWidget {
       }
     }
     if (id != null) {
-      connect(context, id, 
-        isFileTransfer: isFileTransfer, 
-        isViewCamera: isViewCamera, 
-        isTerminal: isTerminal,
-        loginMethod: loginMethod,
-        password: password);
+      connect(context, id,
+          isFileTransfer: isFileTransfer,
+          isViewCamera: isViewCamera,
+          isTerminal: isTerminal,
+          loginMethod: loginMethod,
+          password: password);
     }
   }
 }

@@ -36,6 +36,8 @@ class RelativeMouseState {
 }
 
 class MainFlutterWindow: NSWindow {
+    private var hotplotChannel: FlutterMethodChannel?
+    private var hotplotMouseMonitor: Any?
     private static let fullscreenWorkAreaSizes = NSMapTable<NSWindow, NSValue>(
         keyOptions: [.weakMemory, .objectPointerPersonality],
         valueOptions: .strongMemory
@@ -65,6 +67,7 @@ class MainFlutterWindow: NSWindow {
         // register self method handler
         let registrar = flutterViewController.registrar(forPlugin: "RustDeskPlugin")
         setMethodHandler(registrar: registrar)
+        setupHotplotNativeBridge(messenger: registrar.messenger)
 
         RegisterGeneratedPlugins(registry: flutterViewController)
 
@@ -88,6 +91,77 @@ class MainFlutterWindow: NSWindow {
         }
 
         super.awakeFromNib()
+    }
+
+    private func hotplotUnlockedMarkerPath() -> String {
+        let tmp = NSTemporaryDirectory()
+        let pid = ProcessInfo.processInfo.processIdentifier
+        return (tmp as NSString).appendingPathComponent("hotplot_unlocked_\(pid)")
+    }
+
+    private func writeHotplotLockEvent(_ kind: String) {
+        let tmp = NSTemporaryDirectory()
+        let path = (tmp as NSString).appendingPathComponent("hotplot_lock_evt")
+        let ms = Int64(Date().timeIntervalSince1970 * 1000)
+        try? "\(kind):\(ms)".write(toFile: path, atomically: true, encoding: .utf8)
+    }
+
+    private func handleHotplotLockOrSleep() {
+        writeHotplotLockEvent("lock")
+        let unlocked = FileManager.default.fileExists(atPath: hotplotUnlockedMarkerPath())
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if unlocked {
+                self.hotplotChannel?.invokeMethod("lockAndMinimize", arguments: nil)
+                if self.isVisible && !self.isMiniaturized {
+                    self.miniaturize(nil)
+                }
+            }
+        }
+    }
+
+    private func setupHotplotNativeBridge(messenger: FlutterBinaryMessenger) {
+        let ch = FlutterMethodChannel(name: "hotplot/native", binaryMessenger: messenger)
+        self.hotplotChannel = ch
+
+        // Native local mouse monitor ensures Ctrl+Option click in the bottom-left
+        // hot zone unlocks reliably even when WKWebView (AppKitView) is displayed.
+        if hotplotMouseMonitor == nil {
+            hotplotMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let self = self, event.window === self else { return event }
+                let flags = event.modifierFlags.intersection([.control, .option])
+                if flags == [.control, .option] {
+                    let pt = event.locationInWindow
+                    // AppKit origin is bottom-left: matches Flutter left:0..52, bottom:48..88 (with small tolerance).
+                    if pt.x >= 0 && pt.x <= 56 && pt.y >= 44 && pt.y <= 92 {
+                        let unlocked = FileManager.default.fileExists(atPath: self.hotplotUnlockedMarkerPath())
+                        if !unlocked {
+                            DispatchQueue.main.async {
+                                self.hotplotChannel?.invokeMethod("unlock", arguments: nil)
+                            }
+                            return nil
+                        }
+                    }
+                }
+                return event
+            }
+        }
+
+        // Native macOS screen lock / sleep / lid-close notifications (parity with Windows WTS + lid switch).
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.handleHotplotLockOrSleep()
+        }
+        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.writeHotplotLockEvent("unlock")
+        }
+        let wsnc = NSWorkspace.shared.notificationCenter
+        wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleHotplotLockOrSleep()
+        }
+        wsnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleHotplotLockOrSleep()
+        }
     }
 
     override public func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {

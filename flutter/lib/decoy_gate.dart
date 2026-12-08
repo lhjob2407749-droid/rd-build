@@ -11,12 +11,12 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:get/get.dart';
 import 'desktop/pages/desktop_home_page.dart';
 import 'desktop/widgets/tabbar_widget.dart';
-import 'main.dart' show kWindowId, clearTopmostOnce, globalKey;
+import 'main.dart' show kWindowId;
 import 'utils/key_chord.dart';
 import 'utils/multi_window_manager.dart';
 import 'desktop/pages/remote_page.dart';
-import 'models/state_model.dart';
-import 'models/platform_model.dart';
+import 'native/macos_input.dart' show getSystemIdleSecondsMac, isCtrlAltDownMac;
+import 'native/win32.dart' show getSystemIdleSeconds_, isCtrlAltDown_;
 import 'package:webview_flutter/webview_flutter.dart' as wv;
 import 'package:webview_windows/webview_windows.dart' as wvw;
 
@@ -45,6 +45,8 @@ class DecoyGate extends StatefulWidget {
 
   static void lockMain() => _DecoyGateState._lockMainStatic();
 
+  static void unlockMain() => _DecoyGateState._mainGate?._unlock();
+
   static void suppressNextHidden() => _DecoyGateState._suppressHidden = true;
 
   @override
@@ -65,20 +67,23 @@ class _DecoyGateState extends State<DecoyGate>
   static void suppressNextHidden() {
     _suppressHidden = true;
   }
+
   bool _unlocked = false;
   int _taps = 0;
   Timer? _timer;
   Timer? _blurTimer;
   Timer? _relockPoll;
   Timer? _idleTimer;
-  Timer? _lockPoll;
-  Timer? _chordPoll;
-  Timer? _wtsPoll;
+  Timer? _signalPoll;
+  int _signalStartMs = 0;
   int _wtsStartMs = 0;
   int _chordStartMs = 0;
-  bool _wasLocked = false;
-  int _lastUnlockMs = 0;
+  bool _signalBusy = false;
+  bool _lidClosed = false;
   String _tmpPath = '';
+  Timer? _idlePoll;
+  static const int _idleLimitSeconds = 10 * 60;
+  static const Duration _idlePollInterval = Duration(seconds: 30);
 
   void _dbg(String msg) {
     if (_tmpPath.isEmpty) return;
@@ -88,7 +93,21 @@ class _DecoyGateState extends State<DecoyGate>
           mode: FileMode.append);
     } catch (_) {}
   }
+
   final FocusNode _kbdFocus = FocusNode();
+  MethodChannel? _macNativeChannel;
+
+  void _syncUnlockedMarker(bool unlocked) {
+    if (!(Platform.isWindows || Platform.isMacOS) || _tmpPath.isEmpty) return;
+    final f = File('$_tmpPath/hotplot_unlocked_$pid');
+    try {
+      if (unlocked) {
+        f.writeAsStringSync('1');
+      } else if (f.existsSync()) {
+        f.deleteSync();
+      }
+    } catch (_) {}
+  }
 
   void _bumpActivity() {
     // only used by chord/lock now; blur & idle auto-exit removed
@@ -96,9 +115,18 @@ class _DecoyGateState extends State<DecoyGate>
   final Map<LogicalKeyboardKey, int> _down = {};
   bool _chordFired = false;
 
+  bool get _unlockShortcutDown {
+    if (Platform.isWindows) return isCtrlAltDown_();
+    if (Platform.isMacOS) return isCtrlAltDownMac();
+    return HardwareKeyboard.instance.isControlPressed &&
+        HardwareKeyboard.instance.isAltPressed;
+  }
+
   void _onHotZoneTap() {
-    debugPrint('[tap] unlocked=$_unlocked taps=$_taps');
-    if (_unlocked) {
+    if (_unlocked) return;
+    if (isDesktop) {
+      if (!_unlockShortcutDown) return;
+      _unlock();
       return;
     }
     _taps++;
@@ -116,61 +144,76 @@ class _DecoyGateState extends State<DecoyGate>
   void initState() {
     super.initState();
     _unlocked = widget.unlockedAtStart;
+    _kbdFocus.canRequestFocus = !_unlocked;
     if (kWindowId == null) _mainGate = this;
-    getTemporaryDirectory().then((d) {
-      _tmpPath = d.path;
+    if (Platform.isWindows || Platform.isMacOS) {
+      // Directory.systemTemp matches Rust std::env::temp_dir() and Swift
+      // NSTemporaryDirectory() on both Windows and macOS (unlike
+      // path_provider's getTemporaryDirectory which uses ~/Library/Caches on macOS).
+      _tmpPath =
+          Directory.systemTemp.path.replaceFirst(RegExp(r'[/\\]+$'), '');
       try {
-        final f = File('/hotplot_dbg.log');
+        final f = File('$_tmpPath/hotplot_dbg.log');
         if (f.existsSync()) f.deleteSync();
       } catch (_) {}
-    });
+      if (kWindowId == null) {
+        try {
+          final f = File('$_tmpPath/hotplot_relock');
+          if (f.existsSync()) f.deleteSync();
+        } catch (_) {}
+      }
+      _syncUnlockedMarker(_unlocked);
+    } else {
+      getTemporaryDirectory().then((d) {
+        _tmpPath = d.path;
+        try {
+          final f = File('${d.path}/hotplot_dbg.log');
+          if (f.existsSync()) f.deleteSync();
+        } catch (_) {}
+        if (kWindowId == null) {
+          try {
+            final f = File('${d.path}/hotplot_relock');
+            if (f.existsSync()) f.deleteSync();
+          } catch (_) {}
+        }
+      });
+    }
+    if (Platform.isMacOS && kWindowId == null) {
+      _macNativeChannel = const MethodChannel('hotplot/native');
+      _macNativeChannel!.setMethodCallHandler((call) async {
+        if (!mounted) return;
+        if (call.method == 'unlock') {
+          if (!_unlocked) _unlock();
+        } else if (call.method == 'lockAndMinimize') {
+          if (_unlocked || _hasRemoteTab()) {
+            _dbg('MAC native lock/sleep');
+            _exitIfSession();
+            _minimizeWindow();
+          }
+        }
+      });
+    }
     WidgetsBinding.instance.addObserver(this);
     windowManager.addListener(this);
     if (widget.chordExit) {
       HardwareKeyboard.instance.addHandler(_onKey);
-      KeyChord.onFire = () => _exitSession(quit: false);
+      KeyChord.onFire = () {
+        if (_unlocked || widget.closeWindowOnExit || _hasRemoteTab()) {
+          _exitSession(quit: false);
+          if (isDesktop && kWindowId == null) {
+            _minimizeWindow();
+          }
+        }
+      };
       KeyChord.reset();
       _bumpActivity();
-      _startChordPoll();
-      _startWtsPoll();
-    }
-    if (kWindowId == null) {
-      getTemporaryDirectory().then((d) {
-        try {
-          final f = File('${d.path}/hotplot_relock');
-          if (f.existsSync()) f.deleteSync();
-        } catch (_) {}
-      });
+      _signalStartMs = DateTime.now().millisecondsSinceEpoch;
+      _startSignalPoll();
     }
     if (!widget.unlockedAtStart) {
       _startRelockPoll();
-    }
-    if (Platform.isWindows) {
-      _lockPoll = Timer.periodic(const Duration(milliseconds: 1500), (_) async {
-        try {
-          final r = await Process.run(
-              'tasklist', ['/fi', 'IMAGENAME eq LogonUI.exe', '/nh']);
-          final locked = (r.stdout as String).contains('LogonUI.exe');
-          final nowMs = DateTime.now().millisecondsSinceEpoch;
-          if (locked &&
-              !_wasLocked &&
-              nowMs - _lastUnlockMs > 4000) {
-            _wasLocked = true;
-            _lockOnResume = true;
-            if (mounted) {
-              if (widget.closeWindowOnExit) {
-                _exitSession();
-              } else if (widget.chordExit) {
-                _exitIfSession();
-              } else {
-                _lock();
-              }
-            }
-          } else if (!locked) {
-            _wasLocked = false;
-          }
-        } catch (_) {}
-      });
+    } else {
+      _startIdlePoll();
     }
   }
 
@@ -179,7 +222,8 @@ class _DecoyGateState extends State<DecoyGate>
     _timer?.cancel();
     _blurTimer?.cancel();
     _relockPoll?.cancel();
-    _lockPoll?.cancel();
+    _idlePoll?.cancel();
+    _signalPoll?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     windowManager.removeListener(this);
     if (widget.chordExit) {
@@ -187,22 +231,27 @@ class _DecoyGateState extends State<DecoyGate>
       KeyChord.onFire = null;
       KeyChord.reset();
       _idleTimer?.cancel();
-      _chordPoll?.cancel();
-      _wtsPoll?.cancel();
     }
+    _macNativeChannel?.setMethodCallHandler(null);
+    if (kWindowId == null) _syncUnlockedMarker(false);
     if (kWindowId == null && _mainGate == this) _mainGate = null;
+    _kbdFocus.dispose();
     super.dispose();
   }
 
   void _lock() {
     _dbg('LOCK()');
+    _syncUnlockedMarker(false);
     _down.clear();
     _chordFired = false;
     KeyChord.reset();
+    _kbdFocus.canRequestFocus = true;
+    _kbdFocus.requestFocus();
     if (!mounted) return;
     setState(() {
       _unlocked = false;
     });
+    _idlePoll?.cancel();
     _startRelockPoll();
   }
 
@@ -211,14 +260,31 @@ class _DecoyGateState extends State<DecoyGate>
     _dbg('UNLOCK()');
     _timer?.cancel();
     _taps = 0;
-    _wasLocked = false;
     _lockOnResume = false;
+    _minimizeHandled = false;
     _down.clear();
     _chordFired = false;
     KeyChord.reset();
+    _kbdFocus.canRequestFocus = false;
+    _kbdFocus.unfocus();
+    // Clear stale signal files from a previous exit so the relock/signal
+    // polls cannot immediately bounce the user back to the decoy.
+    if (_tmpPath.isNotEmpty) {
+      for (final name in [
+        'hotplot_relock',
+        'hotplot_chord',
+        'hotplot_lock_evt',
+      ]) {
+        try {
+          File('$_tmpPath/$name').deleteSync();
+        } catch (_) {}
+      }
+    }
+    _syncUnlockedMarker(true);
     setState(() {
       _unlocked = true;
     });
+    _startIdlePoll();
     final auto = Platform.environment['HP_TEST_CONNECT'];
     if (auto != null && auto.contains(',') && kWindowId == null) {
       final parts = auto.split(',');
@@ -232,77 +298,134 @@ class _DecoyGateState extends State<DecoyGate>
     }
   }
 
+  void _startSignalPoll() {
+    _signalPoll?.cancel();
+    _wtsStartMs = _signalStartMs;
+    _chordStartMs = _signalStartMs;
+    _signalPoll = Timer.periodic(
+        const Duration(milliseconds: 250), (_) => _checkSignals());
+  }
 
-  void _startWtsPoll() {
-    _wtsPoll?.cancel();
-    _wtsStartMs = DateTime.now().millisecondsSinceEpoch;
-    _wtsPoll = Timer.periodic(const Duration(milliseconds: 300), (t) async {
-      if (!mounted) return;
-      try {
-        final dir = await getTemporaryDirectory();
-        final f = File('${dir.path}/hotplot_lock_evt');
-        if (!await f.exists()) return;
-        final raw = (await f.readAsString()).trim();
-        final parts = raw.split(':');
-        if (parts.length != 2) return;
-        final ts = int.tryParse(parts[1]) ?? 0;
-        if (ts <= _wtsStartMs) return;
-        _wtsStartMs = ts;
-        if (parts[0] == 'lock') {
-          _dbg('WTS lock');
-          _wasLocked = true;
-          _lockOnResume = true;
-          _down.clear();
-          _chordFired = false;
-          KeyChord.reset();
-          if (widget.closeWindowOnExit) {
-            _exitSession();
-          } else if (widget.chordExit) {
-            _exitIfSession();
-          } else {
-            _lock();
+  Future<void> _checkSignals() async {
+    if (!mounted || _tmpPath.isEmpty || _signalBusy) return;
+    _signalBusy = true;
+    try {
+      if (Platform.isWindows || Platform.isMacOS) {
+        final f = File('$_tmpPath/hotplot_lock_evt');
+        if (await f.exists()) {
+          final raw = (await f.readAsString()).trim();
+          final parts = raw.split(':');
+          final ts = parts.length == 2 ? int.tryParse(parts[1]) ?? 0 : 0;
+          if (ts > _wtsStartMs) {
+            _wtsStartMs = ts;
+            if (parts[0] == 'lock') {
+              _dbg('SYS lock');
+              _lockOnResume = true;
+              _down.clear();
+              _chordFired = false;
+              KeyChord.reset();
+              _chordStartMs = DateTime.now().millisecondsSinceEpoch;
+              if (widget.closeWindowOnExit) {
+                _exitSession();
+              } else if (widget.chordExit) {
+                _exitIfSession();
+                if (Platform.isMacOS && kWindowId == null) {
+                  _minimizeWindow();
+                }
+              } else {
+                _lock();
+              }
+            } else if (parts[0] == 'unlock') {
+              _dbg('SYS unlock');
+              _lockOnResume = false;
+              _down.clear();
+              _chordFired = false;
+              KeyChord.reset();
+            }
           }
-        } else if (parts[0] == 'unlock') {
-          _dbg('WTS unlock');
-          _wasLocked = false;
-          _lockOnResume = false;
-          _lastUnlockMs = DateTime.now().millisecondsSinceEpoch;
-          _down.clear();
-          _chordFired = false;
-          KeyChord.reset();
         }
-      } catch (_) {}
+      }
+      final lid = File('$_tmpPath/hotplot_lid');
+      if (await lid.exists()) {
+        final raw = (await lid.readAsString()).trim();
+        final parts = raw.split(':');
+        final ts = parts.length == 2 ? int.tryParse(parts[1]) ?? 0 : 0;
+        if (ts > _signalStartMs) {
+          if (parts[0] == 'closed' && !_lidClosed) {
+            _lidClosed = true;
+            _dbg('LID closed minimize');
+            if (_unlocked) _exitIfSession();
+            _minimizeWindow();
+          } else if (parts[0] == 'open') {
+            _lidClosed = false;
+          }
+        }
+      }
+      final chord = File('$_tmpPath/hotplot_chord');
+      if (await chord.exists()) {
+        final stamp = int.tryParse((await chord.readAsString()).trim()) ?? 0;
+        if (stamp > _chordStartMs) {
+          _chordStartMs = stamp;
+          if (_unlocked || widget.closeWindowOnExit || _hasRemoteTab()) {
+            _dbg('CHORDFILE fire');
+            _exitSession();
+            if (isDesktop && kWindowId == null) {
+              _minimizeWindow();
+            }
+          }
+        }
+      }
+    } catch (_) {
+    } finally {
+      _signalBusy = false;
+    }
+  }
+
+  void _startIdlePoll() {
+    if (!isDesktop) return;
+    _idlePoll?.cancel();
+    _idlePoll = Timer.periodic(_idlePollInterval, (_) {
+      if (!mounted) return;
+      if (!_unlocked) {
+        _idlePoll?.cancel();
+        return;
+      }
+      if (_systemIdleSeconds() >= _idleLimitSeconds) {
+        _dbg('IDLE 10m minimize');
+        _exitIfSession();
+        _minimizeWindow();
+      }
     });
   }
 
-  void _startChordPoll() {
-    _chordPoll?.cancel();
-    _chordStartMs = DateTime.now().millisecondsSinceEpoch;
-    _chordPoll = Timer.periodic(const Duration(milliseconds: 350), (t) async {
-      if (!mounted) return;
-      try {
-        final dir = await getTemporaryDirectory();
-        final f = File('${dir.path}/hotplot_chord');
-        if (!await f.exists()) return;
-        final stamp = int.tryParse((await f.readAsString()).trim()) ?? 0;
-        if (stamp <= _chordStartMs) return;
-        _chordStartMs = stamp;
-        _dbg('CHORDFILE fire');
-        _exitSession();
-      } catch (_) {}
-    });
+  int _systemIdleSeconds() {
+    try {
+      if (Platform.isWindows) return getSystemIdleSeconds_();
+      if (Platform.isMacOS) return getSystemIdleSecondsMac();
+      return 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  Future<void> _minimizeWindow() async {
+    try {
+      if (kWindowId == null) {
+        await windowManager.minimize();
+      } else {
+        await WindowController.fromWindowId(kWindowId!).minimize();
+      }
+    } catch (_) {}
   }
 
   /// main window watches a flag file written by a session window that exited
   /// via the 4-key chord, so it goes back to the decoy as well.
   void _startRelockPoll() {
     _relockPoll?.cancel();
-    _lockPoll?.cancel();
-    _relockPoll = Timer.periodic(const Duration(milliseconds: 1200), (t) async {
-      if (!mounted) return;
+    _relockPoll = Timer.periodic(const Duration(milliseconds: 1500), (t) async {
+      if (!mounted || _tmpPath.isEmpty) return;
       try {
-        final dir = await getTemporaryDirectory();
-        final f = File('${dir.path}/hotplot_relock');
+        final f = File('$_tmpPath/hotplot_relock');
         if (await f.exists()) {
           await f.delete();
           if (!mounted) return;
@@ -324,21 +447,10 @@ class _DecoyGateState extends State<DecoyGate>
     });
   }
 
-  Future<bool> _isScreenLocked() async {
-    if (!Platform.isWindows) return false;
-    try {
-      final r = await Process.run(
-          'tasklist', ['/fi', 'IMAGENAME eq LogonUI.exe', '/nh']);
-      return (r.stdout as String).contains('LogonUI.exe');
-    } catch (_) {
-      return false;
-    }
-  }
-
   bool _hasRemoteTab() {
     try {
       final c = Get.find<DesktopTabController>();
-      return c.state.value.selectedTabInfo.page is RemotePage;
+      return c.state.value.tabs.any((t) => t.page is RemotePage);
     } catch (_) {
       return false;
     }
@@ -366,14 +478,29 @@ class _DecoyGateState extends State<DecoyGate>
     if (widget.closeWindowOnExit) {
       _closingViaClose = true;
       _exitSession();
-    } else if (kWindowId == null && !widget.chordExit) {
-      // plain main window (non desktop)
-      windowManager.setPreventClose(false).then((_) => windowManager.destroy());
+    } else if (kWindowId == null) {
+      _closingViaClose = true;
+      _closeMainWindowFast();
     }
   }
 
   void onWindowFocus() {
     _blurTimer?.cancel();
+  }
+
+  bool _minimizeHandled = false;
+
+  @override
+  void onWindowMinimize() {
+    if (!_unlocked || _minimizeHandled) return;
+    _minimizeHandled = true;
+    _dbg('MINIMIZE exit');
+    _exitIfSession();
+  }
+
+  @override
+  void onWindowRestore() {
+    _minimizeHandled = false;
   }
 
   @override
@@ -382,21 +509,20 @@ class _DecoyGateState extends State<DecoyGate>
     _dbg('lifecycle $state resume=$_lockOnResume');
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
-      if (Platform.isMacOS &&
-          (widget.chordExit || widget.closeWindowOnExit)) {
+      if (Platform.isMacOS && (widget.chordExit || widget.closeWindowOnExit)) {
         try {
           windowManager.isMinimized().then((min) {
-            if (!min && mounted) _exitIfSession();
+            if (!min && mounted) {
+              _exitIfSession();
+              _minimizeWindow();
+            }
           });
         } catch (_) {}
       } else if (!Platform.isWindows ||
           !(widget.chordExit || widget.closeWindowOnExit)) {
         _lock();
       }
-
     } else if (state == AppLifecycleState.resumed) {
-      _wasLocked = false;
-      _lastUnlockMs = DateTime.now().millisecondsSinceEpoch;
       if (_lockOnResume) {
         _lockOnResume = false;
         if (widget.closeWindowOnExit) {
@@ -409,16 +535,22 @@ class _DecoyGateState extends State<DecoyGate>
   }
 
   bool _onKey(KeyEvent e) {
-
     if (e is KeyDownEvent) {
       final now = DateTime.now().millisecondsSinceEpoch;
-      _dbg('keydown ${e.logicalKey.debugName} down=${_down.length} fired=$_chordFired unlocked=$_unlocked');
       _down.removeWhere((_, ts) => now - ts > 800);
       _down[e.logicalKey] = now;
+      if (_down.length >= 3) {
+        _dbg('keydown ${e.logicalKey.debugName} down=${_down.length}');
+      }
       if (!_chordFired && _down.length >= 4) {
         _chordFired = true;
-        _dbg('CHORD fired down=${_down.length}');
-        _exitSession(quit: false);
+        if (_unlocked || widget.closeWindowOnExit || _hasRemoteTab()) {
+          _dbg('CHORD fired down=${_down.length}');
+          _exitSession(quit: false);
+          if (isDesktop && kWindowId == null) {
+            _minimizeWindow();
+          }
+        }
       }
     } else if (e is KeyUpEvent) {
       _down.remove(e.logicalKey);
@@ -435,20 +567,51 @@ class _DecoyGateState extends State<DecoyGate>
         ..[kEnvPortableExecutable] = exe
         ..['HOTPLOT_RELAUNCHED'] = '1';
       Process.start(
-              'cmd',
-              ['/c', 'timeout /t 1 /nobreak >nul & start "" "$exe"'],
-              environment: env,
-              mode: ProcessStartMode.detached)
+              'cmd', ['/c', 'timeout /t 1 /nobreak >nul & start "" "$exe"'],
+              environment: env, mode: ProcessStartMode.detached)
           .catchError((_) => null);
     } catch (_) {}
   }
 
+  bool _closingMainFast = false;
+
+  void _spawnDetached(String exe, List<String> args) {
+    try {
+      Process.start(exe, args, mode: ProcessStartMode.detached)
+          .then((_) {}, onError: (_) {});
+    } catch (_) {}
+  }
+
+  void _closeMainWindowFast() {
+    if (_closingMainFast) return;
+    _closingMainFast = true;
+    _syncUnlockedMarker(false);
+    if (_unlocked || _hasRemoteTab()) {
+      _exitSession(quit: false);
+    }
+    unawaited(windowManager.hide().catchError((_) {}));
+    unawaited(Future<void>.delayed(const Duration(milliseconds: 40), () async {
+      try {
+        await windowManager.setPreventClose(false);
+        await windowManager.destroy();
+      } catch (_) {}
+      if (Platform.isWindows) {
+        _spawnDetached('taskkill', ['/f', '/im', 'hotplot.exe']);
+        _spawnDetached('taskkill', ['/f', '/im', 'msedgewebview2.exe']);
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      exit(0);
+    }));
+  }
+
   void _exitSession({bool quit = false}) async {
-    _dbg('EXITSESSION quit=$quit closeWin=$widget.closeWindowOnExit');
+    _dbg('EXITSESSION quit=$quit closeWin=${widget.closeWindowOnExit}');
     _lock();
     try {
-      final dir = await getTemporaryDirectory();
-      File('${dir.path}/hotplot_relock').writeAsStringSync('1');
+      final path = _tmpPath.isNotEmpty
+          ? _tmpPath
+          : (await getTemporaryDirectory()).path;
+      File('$path/hotplot_relock').writeAsStringSync('1');
     } catch (_) {}
 
     if (widget.closeWindowOnExit) {
@@ -494,10 +657,8 @@ class _DecoyGateState extends State<DecoyGate>
     try {
       final c = Get.find<DesktopTabController>();
       final tabs = c.state.value.tabs;
-      final remoteKeys = tabs
-          .where((t) => t.page is RemotePage)
-          .map((t) => t.key)
-          .toList();
+      final remoteKeys =
+          tabs.where((t) => t.page is RemotePage).map((t) => t.key).toList();
       for (final key in remoteKeys) {
         final idx = c.state.value.tabs.indexWhere((t) => t.key == key);
         if (idx < 0) continue;
@@ -532,9 +693,11 @@ class _DecoyGateState extends State<DecoyGate>
 
   @override
   Widget build(BuildContext context) {
+    // Constant tree shape: swapping wrappers on unlock remounts the whole
+    // subtree and RemotePage.dispose() kills the live session.
     return KeyboardListener(
       focusNode: _kbdFocus,
-      autofocus: true,
+      autofocus: !_unlocked,
       onKeyEvent: (e) {
         _bumpActivity();
       },
@@ -542,116 +705,131 @@ class _DecoyGateState extends State<DecoyGate>
         onPointerDown: (_) => _bumpActivity(),
         onPointerMove: (_) => _bumpActivity(),
         child: ColoredBox(
-      color: const Color(0xFFF4F6F7),
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: Padding(
-              padding: EdgeInsets.only(
-                  top: (!_unlocked && (Platform.isWindows || Platform.isLinux || Platform.isMacOS))
-                      ? 30
-                      : 0),
-              child: Listener(
-
-                child: widget.child,
-              ),
-            ),
-          ),
-          if (!_unlocked)
-            Positioned.fill(
-              child: ColoredBox(
-                color: const Color(0xFFF4F6F7),
+          color: const Color(0xFFF4F6F7),
+          child: Stack(
+            children: [
+              Positioned.fill(
                 child: Padding(
                   padding: EdgeInsets.only(
-                      top: (Platform.isWindows || Platform.isLinux || Platform.isMacOS) ? 30 : 0),
-                  child: const DecoyWeb(),
+                      top: (!_unlocked &&
+                              (Platform.isWindows ||
+                                  Platform.isLinux ||
+                                  Platform.isMacOS))
+                          ? 30
+                          : 0),
+                  child: Listener(
+                    child: widget.child,
+                  ),
                 ),
               ),
-            ),
-        if (!_unlocked)
-          Positioned.fill(
-            child: IgnorePointer(
-              child: Container(
-                decoration: BoxDecoration(
-                  border: Border.all(color: const Color(0xFFC3CBD3), width: 1),
+              if (!_unlocked)
+                Positioned.fill(
+                  child: ColoredBox(
+                    color: const Color(0xFFF4F6F7),
+                    child: Padding(
+                      padding: EdgeInsets.only(
+                          top: (Platform.isWindows ||
+                                  Platform.isLinux ||
+                                  Platform.isMacOS)
+                              ? 30
+                              : 0),
+                      child: const DecoyWeb(),
+                    ),
+                  ),
                 ),
-              ),
-            ),
+              if (!_unlocked)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        border: Border.all(
+                            color: const Color(0xFFC3CBD3), width: 1),
+                      ),
+                    ),
+                  ),
+                ),
+              if (!_unlocked &&
+                  (Platform.isWindows || Platform.isLinux || Platform.isMacOS))
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: 30,
+                  child: Container(
+                    color: const Color(0xFFE9EDF1),
+                    child: Row(children: [
+                      SizedBox(width: Platform.isMacOS ? 76 : 10),
+                      const Icon(Icons.dashboard_rounded,
+                          size: 16, color: Color(0xFF1FA6A0)),
+                      const SizedBox(width: 6),
+                      const Text('hotplot',
+                          style: TextStyle(
+                              fontSize: 12, color: Color(0xFF4A5560))),
+                      const Spacer(),
+                      _WindowButtons(onCloseMain: _closeMainWindowFast),
+                      const SizedBox(width: 2),
+                    ]),
+                  ),
+                ),
+              if (!_unlocked &&
+                  (Platform.isWindows || Platform.isLinux || Platform.isMacOS))
+                Positioned(
+                  left: 0,
+                  right: 120,
+                  top: 0,
+                  height: 30,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onPanStart: (_) {
+                      try {
+                        if (kWindowId == null) {
+                          windowManager.startDragging();
+                        } else {
+                          WindowController.fromWindowId(kWindowId!)
+                              .startDragging();
+                        }
+                      } catch (_) {}
+                    },
+                    onDoubleTap: () async {
+                      try {
+                        if (kWindowId == null) {
+                          if (await windowManager.isMaximized()) {
+                            await windowManager.unmaximize();
+                          } else {
+                            await windowManager.maximize();
+                          }
+                        } else {
+                          final wc = WindowController.fromWindowId(kWindowId!);
+                          if (await wc.isMaximized()) {
+                            await wc.unmaximize();
+                          } else {
+                            await wc.maximize();
+                          }
+                        }
+                      } catch (_) {}
+                    },
+                  ),
+                ),
+              if (_unlocked && widget.closeWindowOnExit)
+                Positioned(
+                  top: 1,
+                  right: 2,
+                  child: _WindowButtons(onCloseMain: _closeMainWindowFast),
+                ),
+              if (!_unlocked)
+                Positioned(
+                  left: 0,
+                  bottom: 48,
+                  width: 52,
+                  height: 40,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _onHotZoneTap,
+                  ),
+                ),
+            ],
           ),
-        if (!_unlocked && (Platform.isWindows || Platform.isLinux || Platform.isMacOS))
-          Positioned(
-            left: 0, right: 0, top: 0, height: 30,
-            child: Container(
-              color: const Color(0xFFE9EDF1),
-              child: Row(children: [
-                const SizedBox(width: 10),
-                const Icon(Icons.dashboard_rounded,
-                    size: 16, color: Color(0xFF1FA6A0)),
-                const SizedBox(width: 6),
-                const Text('hotplot',
-                    style: TextStyle(fontSize: 12, color: Color(0xFF4A5560))),
-                const Spacer(),
-                _WindowButtons(),
-                const SizedBox(width: 2),
-              ]),
-            ),
-          ),
-        if (!_unlocked && (Platform.isWindows || Platform.isLinux || Platform.isMacOS))
-          Positioned(
-            left: 0, right: 120, top: 0, height: 30,
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onPanStart: (_) {
-                try {
-                  if (kWindowId == null) {
-                    windowManager.startDragging();
-                  } else {
-                    WindowController.fromWindowId(kWindowId!).startDragging();
-                  }
-                } catch (_) {}
-              },
-              onDoubleTap: () async {
-                try {
-                  if (kWindowId == null) {
-                    if (await windowManager.isMaximized()) {
-                      await windowManager.unmaximize();
-                    } else {
-                      await windowManager.maximize();
-                    }
-                  } else {
-                    final wc = WindowController.fromWindowId(kWindowId!);
-                    if (await wc.isMaximized()) {
-                      await wc.unmaximize();
-                    } else {
-                      await wc.maximize();
-                    }
-                  }
-                } catch (_) {}
-              },
-            ),
-          ),
-        if (_unlocked && widget.closeWindowOnExit)
-          Positioned(
-            top: 1,
-            right: 2,
-            child: _WindowButtons(),
-          ),
-        if (!_unlocked)
-          Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            child: Center(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: _onHotZoneTap,
-                child: const SizedBox(width: 96, height: 72),
-              ),
-            ),
-          ),
-        ],
-      ),
-    ),
+        ),
       ),
     );
   }
@@ -666,44 +844,118 @@ class DecoyWeb extends StatefulWidget {
   State<DecoyWeb> createState() => _DecoyWebState();
 }
 
+Future<void>? _windowsWebviewEnv;
+
+Future<void> _prepareWindowsWebview() {
+  return _windowsWebviewEnv ??= _initializeWindowsWebview();
+}
+
+Future<void> _initializeWindowsWebview() async {
+  try {
+    final base = File(Platform.resolvedExecutable).parent.path;
+    final runtimeDir = Directory('$base\\webview2_fixed');
+    if (!await File('${runtimeDir.path}\\msedgewebview2.exe').exists()) {
+      return;
+    }
+    await Process.run('icacls', [
+      runtimeDir.path,
+      '/grant',
+      '*S-1-15-2-2:(OI)(CI)(RX)',
+      '/grant',
+      '*S-1-15-2-1:(OI)(CI)(RX)',
+    ]);
+    final localAppData = Platform.environment['LOCALAPPDATA'];
+    String? userDataPath;
+    if (localAppData != null && localAppData.isNotEmpty) {
+      final dir = Directory('$localAppData\\hotplot\\webview');
+      await dir.create(recursive: true);
+      userDataPath = dir.path;
+    }
+    await wvw.WebviewController.initializeEnvironment(
+      browserExePath: runtimeDir.path,
+      userDataPath: userDataPath,
+    );
+  } catch (e) {
+    debugPrint('[webview2] fixed runtime unavailable: $e');
+  }
+}
+
 class _DecoyWebState extends State<DecoyWeb> {
   bool _failed = false;
-  wv.WebViewController? _android;
+  bool _disposed = false;
+  wv.WebViewController? _wvController;
   wvw.WebviewController? _windows;
+
+  Future<void> _disposeWindows() async {
+    final c = _windows;
+    _windows = null;
+    if (c != null) {
+      try {
+        await c.dispose();
+      } catch (_) {}
+    }
+  }
 
   @override
   void initState() {
     super.initState();
-    if (Platform.isAndroid) {
-      final c = wv.WebViewController()
-        ..setJavaScriptMode(wv.JavaScriptMode.unrestricted)
-        ..setBackgroundColor(const Color(0xFFF4F6F7))
-        ..setNavigationDelegate(wv.NavigationDelegate(
-          onWebResourceError: (e) {
-            if (mounted) setState(() => _failed = true);
-          },
-        ))
-        ..loadRequest(Uri.parse(kDecoyUrl));
-      _android = c;
-    } else if (Platform.isWindows) {
-      final c = wvw.WebviewController();
-      _windows = c;
-      c.initialize().then((_) async {
-        try {
-          await c.loadUrl(kDecoyUrl);
-        } catch (_) {
-          if (mounted) setState(() => _failed = true);
+    if (Platform.isAndroid || Platform.isMacOS) {
+      try {
+        final c = wv.WebViewController()
+          ..setJavaScriptMode(wv.JavaScriptMode.unrestricted)
+          ..setNavigationDelegate(wv.NavigationDelegate(
+            onWebResourceError: (e) {
+              if ((e.isForMainFrame ?? true) && mounted) {
+                setState(() => _failed = true);
+              }
+            },
+          ));
+        // webview_flutter_wkwebview throws UnimplementedError on macOS for
+        // setBackgroundColor (scrollView is iOS-only), so only call on Android.
+        if (Platform.isAndroid) {
+          c.setBackgroundColor(const Color(0xFFF4F6F7));
         }
-        if (mounted) setState(() {});
-      }).catchError((_) {
-        if (mounted) setState(() => _failed = true);
-      });
+        c.loadRequest(Uri.parse(kDecoyUrl));
+        _wvController = c;
+      } catch (_) {
+        _failed = true;
+      }
+    } else if (Platform.isWindows) {
+      unawaited(_startWindowsWebview());
+    }
+  }
+
+  Future<void> _startWindowsWebview() async {
+    await _prepareWindowsWebview();
+    if (_disposed) return;
+    final c = wvw.WebviewController();
+    _windows = c;
+    try {
+      await c.initialize();
+      if (_disposed) return;
+      try {
+        await c.setCacheDisabled(true);
+      } catch (_) {}
+      await c.loadUrl(kDecoyUrl);
+      if (mounted) setState(() {});
+    } catch (_) {
+      if (mounted) setState(() => _failed = true);
+      unawaited(_disposeWindows());
     }
   }
 
   @override
   void dispose() {
-    (_android as dynamic)?.dispose();
+    _disposed = true;
+    unawaited(_disposeWindows());
+    final c = _wvController;
+    _wvController = null;
+    if (c != null) {
+      try {
+        // Stop video/audio playback immediately when unlocking.
+        unawaited(c.loadRequest(Uri.parse('about:blank')));
+      } catch (_) {}
+    }
     super.dispose();
   }
 
@@ -712,8 +964,8 @@ class _DecoyWebState extends State<DecoyWeb> {
     if (_failed) {
       return const PortalDecoyPage();
     }
-    if (Platform.isAndroid && _android != null) {
-      return wv.WebViewWidget(controller: _android!);
+    if ((Platform.isAndroid || Platform.isMacOS) && _wvController != null) {
+      return wv.WebViewWidget(controller: _wvController!);
     }
     if (Platform.isWindows && _windows != null) {
       return wvw.Webview(_windows!);
@@ -893,8 +1145,11 @@ class _EntryCard extends StatelessWidget {
   }
 }
 
-
 class _WindowButtons extends StatelessWidget {
+  const _WindowButtons({this.onCloseMain});
+
+  final VoidCallback? onCloseMain;
+
   Widget _btn(IconData icon, VoidCallback onTap) {
     return InkWell(
       onTap: onTap,
@@ -928,8 +1183,7 @@ class _WindowButtons extends StatelessWidget {
             future: windowManager.isMaximized(),
             builder: (context, snap) {
               final maxed = snap.data ?? false;
-              return _btn(
-                  maxed ? Icons.fullscreen_exit : Icons.fullscreen,
+              return _btn(maxed ? Icons.fullscreen_exit : Icons.fullscreen,
                   () async {
                 if (kWindowId == null) {
                   if (maxed) {
@@ -953,19 +1207,14 @@ class _WindowButtons extends StatelessWidget {
         _btn(Icons.close, () async {
           try {
             if (kWindowId == null) {
-              await windowManager.setPreventClose(false);
-              await windowManager.destroy();
-              try {
-                Process.runSync('taskkill', ['/f', '/im', 'msedgewebview2.exe']);
-              } catch (_) {}
-              try {
-                Process.runSync('taskkill', ['/f', '/im', 'hotplot.exe']);
-              } catch (_) {}
-              exit(0);
+              onCloseMain?.call();
             } else {
               try {
-                final dir = await getTemporaryDirectory();
-                File('${dir.path}/hotplot_relock').writeAsStringSync('1');
+                final dirPath = (Platform.isWindows || Platform.isMacOS)
+                    ? Directory.systemTemp.path
+                        .replaceFirst(RegExp(r'[/\\]+$'), '')
+                    : (await getTemporaryDirectory()).path;
+                File('$dirPath/hotplot_relock').writeAsStringSync('1');
               } catch (_) {}
               try {
                 await DesktopMultiWindow.invokeMethod(

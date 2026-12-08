@@ -229,6 +229,30 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
         std::thread::spawn(move || crate::start_server(false, no_server));
     } else {
+        #[cfg(all(windows, feature = "flutter"))]
+        {
+            // Portable (non-SCM-service) cold start: UI-session args like
+            // `--connect` historically depended on a separately running main
+            // window hosting the in-process server. Bring the core up here
+            // too so a bare `--connect` launch is self-contained.
+            let ui_session_arg = args
+                .first()
+                .map(|a| {
+                    matches!(
+                        a.as_str(),
+                        "--connect"
+                            | "--view-camera"
+                            | "--file-transfer"
+                            | "--port-forward"
+                            | "--play"
+                    )
+                })
+                .unwrap_or(false);
+            if ui_session_arg && !no_server {
+                std::thread::spawn(move || crate::start_server(false, false));
+            }
+        }
+
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // Root CLI management commands must talk to the user `--server` main IPC.
         // Example: `sudo rustdesk --option custom-rendezvous-server` should query the

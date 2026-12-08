@@ -2277,21 +2277,42 @@ fn hotplot_evt_file(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(name)
 }
 
-fn hotplot_write_seq(name: &str) {
-    let path = hotplot_evt_file(name);
-    let ts = std::time::SystemTime::now()
+fn hotplot_now_ms() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn hotplot_is_unlocked() -> bool {
+    hotplot_evt_file(&format!("hotplot_unlocked_{}", std::process::id())).exists()
+}
+
+fn hotplot_fire_chord() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_CHORD_MS: AtomicU64 = AtomicU64::new(0);
+
+    if !hotplot_is_unlocked() {
+        return;
+    }
+    let ts = hotplot_now_ms();
+    let prev = LAST_CHORD_MS.load(Ordering::Relaxed);
+    if ts.saturating_sub(prev) < 1000 {
+        return;
+    }
+    if LAST_CHORD_MS
+        .compare_exchange(prev, ts, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let path = hotplot_evt_file("hotplot_chord");
     let _ = std::fs::write(path, ts.to_string());
 }
 
 fn hotplot_diag(line: &str) {
     use std::io::Write as _;
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("hotplot");
+    let base = std::env::temp_dir().join("hotplot");
     let _ = std::fs::create_dir_all(&base);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -2303,9 +2324,38 @@ fn hotplot_diag(line: &str) {
 }
 
 /// Installs macOS-only helpers used by the decoy front page:
-/// global 4-key detector (CGEventTap, needs Accessibility) and a diag marker.
+/// 1) Physical key-state polling (CGEventSourceKeyState) so 4-key chord works
+///    even while remote grab consumes events.
+/// 2) Global CGEventTap (when Accessibility is granted) for <1ms detection.
 pub fn install_hotplot_monitors() {
     HOTPLOT_MONITORS_ONCE.call_once(|| {
+        // Thread 1: hardware key-state polling (mirrors Windows GetAsyncKeyState).
+        std::thread::spawn(|| {
+            #[link(name = "ApplicationServices", kind = "framework")]
+            extern "C" {
+                fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+            }
+            const HID_SYSTEM_STATE: i32 = 1;
+            const VK_CAPS_LOCK: u16 = 57;
+
+            loop {
+                let mut pressed = 0u32;
+                for key in 0u16..=127u16 {
+                    if key == VK_CAPS_LOCK {
+                        continue;
+                    }
+                    if unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, key) } {
+                        pressed += 1;
+                    }
+                }
+                if pressed >= 4 {
+                    hotplot_fire_chord();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+
+        // Thread 2: CGEventTap for immediate 4-key detection.
         std::thread::spawn(|| {
             use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
             use core_graphics::event::{
@@ -2330,8 +2380,9 @@ pub fn install_hotplot_monitors() {
                         CGEventType::KeyDown => {
                             if !pressed.iter().any(|(k, _)| *k == code) {
                                 pressed.push((code, std::time::Instant::now()));
-                                if pressed.len() == 4 {
-                                    hotplot_write_seq("hotplot_chord");
+                                if pressed.len() >= 4 {
+                                    drop(pressed);
+                                    hotplot_fire_chord();
                                 }
                             }
                         }

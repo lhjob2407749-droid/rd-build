@@ -19,6 +19,31 @@ int getWindowsTargetBuildNumber_() {
   return buildNumber;
 }
 
+/// Whether Ctrl and Alt are both held in this Windows session.
+bool isCtrlAltDown_() {
+  const vkControl = 0x11;
+  const vkMenu = 0x12;
+  return (win32.GetAsyncKeyState(vkControl) & 0x8000) != 0 &&
+      (win32.GetAsyncKeyState(vkMenu) & 0x8000) != 0;
+}
+
+/// Seconds since the last keyboard or mouse input in this Windows session.
+///
+/// [Note]
+/// Please use this function wrapped with `Platform.isWindows`.
+int getSystemIdleSeconds_() {
+  final info = calloc<win32.LASTINPUTINFO>();
+  try {
+    info.ref.cbSize = sizeOf<win32.LASTINPUTINFO>();
+    if (win32.GetLastInputInfo(info) == 0) return 0;
+    final now = win32.GetTickCount() & 0xffffffff;
+    final last = info.ref.dwTime & 0xffffffff;
+    return ((now - last) & 0xffffffff) ~/ 1000;
+  } finally {
+    calloc.free(info);
+  }
+}
+
 /// Get Windows OS version pointer
 ///
 /// [Note]

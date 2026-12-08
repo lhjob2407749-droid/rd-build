@@ -12,6 +12,8 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 
@@ -265,7 +267,6 @@ class RustDeskMultiWindowManager {
     bool openInTabs = type != WindowType.RemoteDesktop ||
         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
 
-
     if (windows.length > 1 || !openInTabs) {
       final stale = <int>[];
       for (final windowId in List<int>.from(windows)) {
@@ -300,7 +301,6 @@ class RustDeskMultiWindowManager {
     return _newSession(openInTabs, type, methodName, remoteId, windows, msg);
   }
 
-
   Future<MultiWindowCallResult> _openRemoteInMainTab(
     String id, {
     String? password,
@@ -309,6 +309,12 @@ class RustDeskMultiWindowManager {
     bool? forceRelay,
     String? switchUuid,
   }) async {
+    // DesktopRemoteScreen normally initializes the native keyboard grab.
+    // Our single-window tab mode bypasses it, so initialize here.
+    try {
+      bind.mainInitInputSource();
+      stateGlobal.getInputSource(force: true);
+    } catch (_) {}
     final c = Get.find<DesktopTabController>();
     final existing = c.state.value.tabs.indexWhere((t) => t.key == id);
     if (existing >= 0) {
@@ -333,6 +339,12 @@ class RustDeskMultiWindowManager {
         isSharedPassword: isSharedPassword,
       ),
     ));
+    for (final ms in [100, 500, 1200]) {
+      Future.delayed(Duration(milliseconds: ms), () {
+        final idx = c.state.value.tabs.indexWhere((t) => t.key == id);
+        if (idx >= 0) c.jumpTo(idx);
+      });
+    }
     return MultiWindowCallResult(kWindowMainId, null);
   }
 
@@ -553,7 +565,8 @@ class RustDeskMultiWindowManager {
     }
     for (int i = 0; i < windows.length; i++) {
       final wId = windows[i];
-      final shouldSavePos = type != WindowType.Terminal || i == windows.length - 1;
+      final shouldSavePos =
+          type != WindowType.Terminal || i == windows.length - 1;
       if (shouldSavePos) {
         debugPrint("closing multi window, type: ${type.toString()} id: $wId");
         try {

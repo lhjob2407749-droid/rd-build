@@ -27,6 +27,7 @@ import 'common.dart';
 import 'consts.dart';
 import 'decoy_gate.dart';
 import 'mobile/pages/home_page.dart';
+import 'mobile/pages/mobile_setup_page.dart';
 import 'mobile/pages/server_page.dart';
 import 'mobile/widgets/deploy_dialog.dart';
 import 'models/platform_model.dart';
@@ -35,7 +36,6 @@ import 'models/platform_model.dart';
 int? kWindowId;
 WindowType? kWindowType;
 late List<String> kBootArgs;
-
 
 Future<void> _forceForegroundOnce({bool pulse = false}) async {
   if (!isWindows) return;
@@ -53,7 +53,9 @@ if ($h -ne [IntPtr]::Zero) {
     [FGZ]::SetWindowPos($h, (New-Object IntPtr(-2)), 0,0,0,0, 0x0003) | Out-Null
   }
 }
-""".replaceAll("__APP_PID__", "$pid").replaceAll("__PULSE__", pulse ? "\$true" : "\$false");
+"""
+      .replaceAll("__APP_PID__", "$pid")
+      .replaceAll("__PULSE__", pulse ? "\$true" : "\$false");
   try {
     final r = await Process.run('powershell',
         ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script]);
@@ -73,7 +75,9 @@ if ($h -ne [IntPtr]::Zero) {
   $ok = [NTZ]::SetWindowPos($h, (New-Object IntPtr(-2)), 0,0,0,0, 0x0003)
   Write-Output "ok=$ok style=$([NTZ]::GetWindowLong($h,-20).ToString('X'))"
 }
-""".replaceAll("__APP_PID__", "$pid").replaceAll("__PULSE__", pulse ? "\$true" : "\$false");
+"""
+      .replaceAll("__APP_PID__", "$pid")
+      .replaceAll("__PULSE__", pulse ? "\$true" : "\$false");
   try {
     final r = await Process.run('powershell',
         ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', script]);
@@ -204,8 +208,8 @@ void ensureUiDefaults() {
     // single-window UX: always open sessions as tabs
     try {
       if (!mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs)) {
-        unawaited(bind.mainSetLocalOption(
-            key: kOptionOpenNewConnInTabs, value: 'Y'));
+        unawaited(
+            bind.mainSetLocalOption(key: kOptionOpenNewConnInTabs, value: 'Y'));
       }
     } catch (_) {}
   } catch (_) {}
@@ -218,13 +222,15 @@ Future<void> ensureServerConfig() async {
     if (cur.isNotEmpty) {
       return;
     }
-    await bind.mainSetOption(key: 'custom-rendezvous-server', value: kServerHost);
+    await bind.mainSetOption(
+        key: 'custom-rendezvous-server', value: kServerHost);
     await bind.mainSetOption(key: 'relay-server', value: kServerHost);
     await bind.mainSetOption(key: 'key', value: kServerKey);
     await bind.mainSetOption(key: 'enable-udp-punch', value: 'N');
     await bind.mainSetOption(key: 'enable-tcp-punch', value: 'N');
     await bind.mainSetOption(key: 'enable-webrtc', value: 'N');
-    await bind.mainSetOption(key: 'verification-method', value: 'use-permanent-password');
+    await bind.mainSetOption(
+        key: 'verification-method', value: 'use-permanent-password');
     await bind.mainSetOption(key: 'approve-mode', value: 'password');
   } catch (e) {
     debugPrint('ensureServerConfig failed: $e');
@@ -275,7 +281,15 @@ void runMainApp(bool startService) async {
     final handledByUniLinks = await initUniLinks();
     debugPrint("handled by uni links: $handledByUniLinks");
     if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
-      windowManager.hide();
+      if (kWindowId == null) {
+        windowManager.show();
+        windowManager.focus();
+        Future.delayed(const Duration(milliseconds: 600), DecoyGate.unlockMain);
+        Future.delayed(
+            const Duration(milliseconds: 1600), DecoyGate.unlockMain);
+      } else {
+        windowManager.hide();
+      }
     } else {
       windowManager.show();
       windowManager.focus();
@@ -284,7 +298,10 @@ void runMainApp(bool startService) async {
       if (isWindows) {
         unawaited(_forceForegroundOnce(pulse: true));
         Future.delayed(const Duration(milliseconds: 900), _forceForegroundOnce);
-        Future.delayed(const Duration(milliseconds: 2200), _forceForegroundOnce);
+        Future.delayed(
+            const Duration(milliseconds: 2200), _forceForegroundOnce);
+        // Safety net: clear any lingering topmost flag from the pulse.
+        Future.delayed(const Duration(milliseconds: 5000), clearTopmostOnce);
       }
       if (isMacOS) {
         unawaited(windowManager.setAlwaysOnTop(true));
@@ -573,9 +590,12 @@ class App extends StatefulWidget {
 }
 
 class _AppState extends State<App> with WidgetsBindingObserver {
+  late bool _showMobileSetup;
+
   @override
   void initState() {
     super.initState();
+    _showMobileSetup = isAndroid && !bind.isOutgoingOnly();
     WidgetsBinding.instance.window.onPlatformBrightnessChanged = () {
       final userPreference = MyTheme.getThemeModePreference();
       if (userPreference != ThemeMode.system) return;
@@ -626,6 +646,18 @@ class _AppState extends State<App> with WidgetsBindingObserver {
     stateGlobal.isPortrait.value = orientation == Orientation.portrait;
   }
 
+  Widget _buildHome() {
+    if (isAndroid && !bind.isOutgoingOnly() && _showMobileSetup) {
+      return MobileSetupPage(
+        onDone: () => setState(() => _showMobileSetup = false),
+      );
+    }
+    return DecoyGate(
+      chordExit: isDesktop,
+      child: isDesktop ? const DesktopTabPage() : HomePage(),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     // final analytics = FirebaseAnalytics.instance;
@@ -650,11 +682,7 @@ class _AppState extends State<App> with WidgetsBindingObserver {
           theme: MyTheme.lightTheme,
           darkTheme: MyTheme.darkTheme,
           themeMode: MyTheme.currentThemeMode(),
-          home: isWeb
-              ? WebHomePage()
-              : DecoyGate(
-                  chordExit: isDesktop,
-                  child: isDesktop ? const DesktopTabPage() : HomePage()),
+          home: isWeb ? WebHomePage() : _buildHome(),
           localizationsDelegates: const [
             GlobalMaterialLocalizations.delegate,
             GlobalWidgetsLocalizations.delegate,

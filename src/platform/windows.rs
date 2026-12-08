@@ -2281,45 +2281,137 @@ fn nkro_diag_line(line: &str) {
 
 static NKRO_DIAG_ONCE: std::sync::Once = std::sync::Once::new();
 
-/// Diagnostic only: logs the maximum count of simultaneously pressed keys.
-/// Does not trigger anything.
+/// Diagnostic only: reset the log. The low-level hook records new maxima.
 pub fn install_nkro_diag() {
     NKRO_DIAG_ONCE.call_once(|| {
-        std::thread::spawn(|| unsafe {
-            use winapi::um::winuser::GetAsyncKeyState;
-            let _ = std::fs::write(nkro_diag_path(), "");
-            nkro_diag_line("diag_start");
-            let mut max = 0usize;
-            let mut last_report = std::time::Instant::now();
-            loop {
-                let mut cur: Vec<u32> = Vec::new();
-                for vk in 0x08u32..=0xFE {
-                    if vk == 0xE7 {
-                        continue;
-                    }
-                    if (GetAsyncKeyState(vk as i32) as i16) < 0 {
-                        cur.push(vk);
-                    }
-                }
-                if cur.len() > max {
-                    max = cur.len();
-                    let names: Vec<String> =
-                        cur.iter().map(|v| format!("{:02X}", v)).collect();
-                    nkro_diag_line(&format!("max={} vks={}", max, names.join(",")));
-                }
-                if last_report.elapsed() > std::time::Duration::from_secs(30) {
-                    last_report = std::time::Instant::now();
-                    nkro_diag_line(&format!("alive max={}", max));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(30));
-            }
-        });
+        let _ = std::fs::write(nkro_diag_path(), "");
+        nkro_diag_line("diag_start");
     });
 }
 
 pub fn install_key_chord_hook() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static LAST_CHORD_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn is_unlocked_marker_present() -> bool {
+        std::env::temp_dir()
+            .join(format!("hotplot_unlocked_{}", std::process::id()))
+            .exists()
+    }
+
+    fn find_main_window() -> Option<winapi::shared::windef::HWND> {
+        unsafe {
+            use winapi::shared::minwindef::{BOOL, LPARAM, TRUE};
+            use winapi::shared::windef::HWND;
+            use winapi::um::winuser::{
+                EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            };
+            struct Search {
+                pid: u32,
+                found: HWND,
+            }
+            unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let state = &mut *(lparam as *mut Search);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid == state.pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                    let mut buf = [0u16; 64];
+                    let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                    if len > 0 {
+                        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+                        if cls == "FLUTTER_RUNNER_WIN32_WINDOW" {
+                            state.found = hwnd;
+                            return 0;
+                        }
+                    }
+                }
+                TRUE
+            }
+            let mut state = Search {
+                pid: std::process::id(),
+                found: std::ptr::null_mut(),
+            };
+            EnumWindows(Some(enum_proc), &mut state as *mut Search as LPARAM);
+            if state.found.is_null() {
+                None
+            } else {
+                Some(state.found)
+            }
+        }
+    }
+
+    fn fire_chord_exit() {
+        if !is_unlocked_marker_present() {
+            return;
+        }
+        let ts = now_ms();
+        let prev = LAST_CHORD_MS.load(Ordering::Relaxed);
+        if ts.saturating_sub(prev) < 1000 {
+            return;
+        }
+        if LAST_CHORD_MS
+            .compare_exchange(prev, ts, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let path = std::env::temp_dir().join("hotplot_chord");
+        let _ = std::fs::write(path, ts.to_string());
+        // Directly minimize the main window via Win32. This bypasses the
+        // Flutter event loop (which may be busy rendering remote video) and
+        // triggers the onWindowMinimize -> exit-to-decoy path immediately.
+        if let Some(hwnd) = find_main_window() {
+            unsafe {
+                use winapi::um::winuser::{ShowWindow, SW_MINIMIZE};
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+    }
+
     CHORD_HOOK_ONCE.call_once(|| {
+        // Poll physical keyboard state via GetAsyncKeyState. The rdev grab
+        // hook (installed later, called first in the LL chain) may consume
+        // real key events before our chord hook sees them. GetAsyncKeyState
+        // queries the OS directly and cannot be blocked by hooks.
         std::thread::spawn(|| unsafe {
+            use winapi::um::winuser::GetAsyncKeyState;
+            loop {
+                let mut pressed = 0u32;
+                for vk in 0x08u32..=0xDF {
+                    // Skip mouse buttons (0x01-0x07), generic modifier aliases
+                    // (0x10-0x12 duplicate 0xA0-0xA5 so Ctrl+Alt would count as
+                    // 4 keys), and reserved/unassigned codes.
+                    if matches!(vk, 0x0A | 0x0B | 0x0E | 0x0F | 0x10 | 0x11 | 0x12)
+                        || (0x16..=0x1F).contains(&vk)
+                        || (0x3A..=0x40).contains(&vk)
+                        || (0x5E..=0x5E).contains(&vk)
+                        || (0x88..=0x8F).contains(&vk)
+                        || (0x97..=0x9F).contains(&vk)
+                        || (0xB8..=0xB9).contains(&vk)
+                        || (0xC1..=0xDA).contains(&vk)
+                    {
+                        continue;
+                    }
+                    if (GetAsyncKeyState(vk as i32) as u32) & 0x8000 != 0 {
+                        pressed += 1;
+                    }
+                }
+                if pressed >= 4 {
+                    fire_chord_exit();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        std::thread::spawn(|| unsafe {
+            use std::sync::atomic::AtomicUsize;
             use winapi::shared::minwindef::{LPARAM, LRESULT, WPARAM};
             use winapi::um::libloaderapi::GetModuleHandleW;
             use winapi::um::winuser::{
@@ -2327,34 +2419,43 @@ pub fn install_key_chord_hook() {
                 WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
             };
             static PRESSED: Mutex<Vec<(u32, Instant)>> = Mutex::new(Vec::new());
+            static MAX_PRESSED: AtomicUsize = AtomicUsize::new(0);
 
             unsafe extern "system" fn proc_(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 if code >= 0 {
                     let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
                     let vk = kb.vkCode;
-                    let mut pressed = PRESSED.lock().unwrap();
-                    pressed.retain(|(_, at)| at.elapsed() < Duration::from_millis(800));
-                    match wparam as u32 {
-                        WM_KEYDOWN | WM_SYSKEYDOWN => {
-                            if !pressed.iter().any(|(k, _)| *k == vk) {
-                                pressed.push((vk, Instant::now()));
-                                if pressed.len() == 4 {
-                                    let path = std::env::temp_dir().join("hotplot_chord");
-                                    let _ = std::fs::write(
-                                        path,
-                                        std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|d| d.as_millis())
-                                            .unwrap_or(0)
-                                            .to_string(),
-                                    );
+                    if !matches!(vk, 0x10 | 0x11 | 0x12 | 0xE7) {
+                        let mut pressed = PRESSED.lock().unwrap();
+                        pressed.retain(|(_, at)| at.elapsed() < Duration::from_millis(800));
+                        match wparam as u32 {
+                            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                                if !pressed.iter().any(|(k, _)| *k == vk) {
+                                    pressed.push((vk, Instant::now()));
+                                    let count = pressed.len();
+                                    if count > MAX_PRESSED.load(Ordering::Relaxed) {
+                                        MAX_PRESSED.store(count, Ordering::Relaxed);
+                                        let names: Vec<String> = pressed
+                                            .iter()
+                                            .map(|(k, _)| format!("{:02X}", k))
+                                            .collect();
+                                        nkro_diag_line(&format!(
+                                            "max={} vks={}",
+                                            count,
+                                            names.join(",")
+                                        ));
+                                    }
+                                    if count >= 4 {
+                                        drop(pressed);
+                                        fire_chord_exit();
+                                    }
                                 }
                             }
+                            WM_KEYUP | WM_SYSKEYUP => {
+                                pressed.retain(|(k, _)| *k != vk);
+                            }
+                            _ => {}
                         }
-                        WM_KEYUP | WM_SYSKEYUP => {
-                            pressed.retain(|(k, _)| *k != vk);
-                        }
-                        _ => {}
                     }
                 }
                 CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
@@ -2373,6 +2474,21 @@ pub fn install_key_chord_hook() {
             nkro_diag_line("hook=ok");
 
             // WTS session lock/unlock events (authoritative; minimize does not fire)
+            #[repr(C)]
+            struct PowerBroadcastSetting {
+                power_setting: winapi::shared::guiddef::GUID,
+                data_length: u32,
+                data: [u8; 2],
+            }
+
+            const LID_SWITCH_GUID: winapi::shared::guiddef::GUID =
+                winapi::shared::guiddef::GUID {
+                    Data1: 0xBA3E0F4D,
+                    Data2: 0xB817,
+                    Data3: 0x4094,
+                    Data4: [0xA2, 0xD1, 0xD5, 0x63, 0x79, 0xE6, 0xA0, 0xF3],
+                };
+
             unsafe extern "system" fn wnd_proc(
                 hwnd: winapi::shared::windef::HWND,
                 msg: u32,
@@ -2380,6 +2496,23 @@ pub fn install_key_chord_hook() {
                 lparam: winapi::shared::minwindef::LPARAM,
             ) -> winapi::shared::minwindef::LRESULT {
                 use winapi::um::winuser::{WTS_SESSION_LOCK, WTS_SESSION_UNLOCK};
+                if msg == 0x0218 && wparam == 0x8013 {
+                    let setting = &*(lparam as *const PowerBroadcastSetting);
+                    if setting.data_length > 0
+                        && setting.power_setting.Data1 == LID_SWITCH_GUID.Data1
+                        && setting.power_setting.Data2 == LID_SWITCH_GUID.Data2
+                        && setting.power_setting.Data3 == LID_SWITCH_GUID.Data3
+                        && setting.power_setting.Data4 == LID_SWITCH_GUID.Data4
+                    {
+                        let path = std::env::temp_dir().join("hotplot_lid");
+                        let kind = if setting.data[0] == 0 { "closed" } else { "open" };
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
+                        let _ = std::fs::write(path, format!("{}:{}", kind, ts));
+                    }
+                }
                 if msg == winapi::um::winuser::WM_WTSSESSION_CHANGE {
                     let kind = if wparam == WTS_SESSION_LOCK {
                         Some("lock")
@@ -2439,6 +2572,21 @@ pub fn install_key_chord_hook() {
                     }
                     const NOTIFY_FOR_THIS_SESSION: u32 = 0;
                     WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+
+                    #[link(name = "powrprof")]
+                    extern "system" {
+                        fn RegisterPowerSettingNotification(
+                            recipient: winapi::shared::windef::HWND,
+                            setting: *const winapi::shared::guiddef::GUID,
+                            flags: u32,
+                        ) -> isize;
+                    }
+                    const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
+                    RegisterPowerSettingNotification(
+                        hwnd,
+                        &LID_SWITCH_GUID,
+                        DEVICE_NOTIFY_WINDOW_HANDLE,
+                    );
                 }
             }
 
@@ -3494,11 +3642,7 @@ pub fn get_unicode_from_vk(vk: u32) -> Option<u16> {
 }
 
 pub fn is_process_consent_running() -> ResultType<bool> {
-    let output = std::process::Command::new("cmd")
-        .args(&["/C", "tasklist | findstr consent.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
-    Ok(output.status.success() && !output.stdout.is_empty())
+    Ok(!get_pids("consent.exe")?.is_empty())
 }
 
 pub struct WakeLock(u32);

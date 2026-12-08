@@ -78,3 +78,26 @@ pub mod privacy_mode;
 pub mod virtual_display_manager;
 
 mod kcp_stream;
+
+#[cfg(target_os = "android")]
+mod android_atexit {
+    use std::os::raw::{c_int, c_void};
+
+    extern "C" {
+        fn __cxa_atexit(
+            func: extern "C" fn(*mut c_void),
+            arg: *mut c_void,
+            dso: *mut c_void,
+        ) -> c_int;
+    }
+
+    extern "C" fn trampoline(arg: *mut c_void) {
+        let func: extern "C" fn() = unsafe { std::mem::transmute(arg) };
+        func();
+    }
+
+    #[no_mangle]
+    pub extern "C" fn atexit(func: extern "C" fn()) -> c_int {
+        unsafe { __cxa_atexit(trampoline, func as *mut c_void, std::ptr::null_mut()) }
+    }
+}
