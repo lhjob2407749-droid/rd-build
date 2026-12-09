@@ -184,11 +184,11 @@ class _DecoyGateState extends State<DecoyGate>
         if (!mounted) return;
         if (call.method == 'unlock') {
           if (!_unlocked) _unlock();
-        } else if (call.method == 'lockAndMinimize') {
+        } else if (call.method == 'lockAndMinimize' ||
+            call.method == 'lockAndHide') {
           if (_unlocked || _hasRemoteTab()) {
-            _dbg('MAC native lock/sleep');
+            _dbg('MAC native ${call.method}');
             _exitIfSession();
-            _minimizeWindow();
           }
         }
       });
@@ -410,6 +410,11 @@ class _DecoyGateState extends State<DecoyGate>
 
   Future<void> _minimizeWindow() async {
     try {
+      if (Platform.isMacOS && kWindowId == null) {
+        // Hide silently via AppKit without playing macOS Genie minimize animation.
+        await _macNativeChannel?.invokeMethod('silentHide');
+        return;
+      }
       if (kWindowId == null) {
         await windowManager.minimize();
       } else {
@@ -510,14 +515,13 @@ class _DecoyGateState extends State<DecoyGate>
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       if (Platform.isMacOS && (widget.chordExit || widget.closeWindowOnExit)) {
-        try {
-          windowManager.isMinimized().then((min) {
-            if (!min && mounted) {
-              _exitIfSession();
-              _minimizeWindow();
-            }
-          });
-        } catch (_) {}
+        // Silently close remote session and flip back to decoy page when hidden
+        // or switching spaces — do NOT call minimize() (avoids Genie animation
+        // and prevent flashing loops).
+        if (_unlocked || _hasRemoteTab()) {
+          _dbg('MAC hidden silent exit');
+          _exitIfSession();
+        }
       } else if (!Platform.isWindows ||
           !(widget.chordExit || widget.closeWindowOnExit)) {
         _lock();
@@ -607,12 +611,17 @@ class _DecoyGateState extends State<DecoyGate>
   void _exitSession({bool quit = false}) async {
     _dbg('EXITSESSION quit=$quit closeWin=${widget.closeWindowOnExit}');
     _lock();
-    try {
-      final path = _tmpPath.isNotEmpty
-          ? _tmpPath
-          : (await getTemporaryDirectory()).path;
-      File('$path/hotplot_relock').writeAsStringSync('1');
-    } catch (_) {}
+    // Only secondary session windows notify the main window via hotplot_relock.
+    // Writing it from the main window causes _startRelockPoll() to force-show
+    // the hidden/minimized main window and create a flashing animation loop.
+    if (widget.closeWindowOnExit || kWindowId != null) {
+      try {
+        final path = _tmpPath.isNotEmpty
+            ? _tmpPath
+            : (await getTemporaryDirectory()).path;
+        File('$path/hotplot_relock').writeAsStringSync('1');
+      } catch (_) {}
+    }
 
     if (widget.closeWindowOnExit) {
       try {
@@ -1172,7 +1181,9 @@ class _WindowButtons extends StatelessWidget {
       ),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
         _btn(Icons.remove, () {
-          if (kWindowId == null) {
+          if (Platform.isMacOS && kWindowId == null) {
+            const MethodChannel('hotplot/native').invokeMethod('silentHide');
+          } else if (kWindowId == null) {
             windowManager.minimize();
           } else {
             WindowController.fromWindowId(kWindowId!).minimize();

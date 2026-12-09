@@ -23,6 +23,7 @@ const int _kHidSystemState = 1;
 const int _kAnyInputEventType = 0xFFFFFFFF;
 const int _kControlFlag = 0x40000;
 const int _kAlternateFlag = 0x80000;
+const int _kCommandFlag = 0x100000;
 
 int getSystemIdleSecondsMac() => _ApplicationServices._secondsSinceLastInput(
         _kHidSystemState, _kAnyInputEventType)
@@ -30,5 +31,8 @@ int getSystemIdleSecondsMac() => _ApplicationServices._secondsSinceLastInput(
 
 bool isCtrlAltDownMac() {
   final flags = _ApplicationServices._flagsState(_kHidSystemState);
-  return flags & _kControlFlag != 0 && flags & _kAlternateFlag != 0;
+  final alt = (flags & _kAlternateFlag) != 0;
+  final ctrl = (flags & _kControlFlag) != 0;
+  final cmd = (flags & _kCommandFlag) != 0;
+  return alt && (ctrl || cmd);
 }

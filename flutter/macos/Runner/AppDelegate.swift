@@ -28,6 +28,7 @@ class AppDelegate: FlutterAppDelegate {
     }
 
     override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        sender.unhide(nil)
         if !flag {
             for win in sender.windows {
                 if win.isMiniaturized {

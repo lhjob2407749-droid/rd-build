@@ -112,28 +112,55 @@ class MainFlutterWindow: NSWindow {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             if unlocked {
-                self.hotplotChannel?.invokeMethod("lockAndMinimize", arguments: nil)
-                if self.isVisible && !self.isMiniaturized {
-                    self.miniaturize(nil)
-                }
+                self.hotplotChannel?.invokeMethod("lockAndHide", arguments: nil)
+                NSApplication.shared.hide(nil)
             }
         }
     }
 
+    override func miniaturize(_ sender: Any?) {
+        // Intercept native yellow minimize button and windowManager.minimize()
+        // so macOS hides silently without playing the Genie/Scale animation.
+        let unlocked = FileManager.default.fileExists(atPath: hotplotUnlockedMarkerPath())
+        if unlocked {
+            hotplotChannel?.invokeMethod("lockAndHide", arguments: nil)
+        }
+        NSApplication.shared.hide(nil)
+    }
+
     private func setupHotplotNativeBridge(messenger: FlutterBinaryMessenger) {
         let ch = FlutterMethodChannel(name: "hotplot/native", binaryMessenger: messenger)
+        ch.setMethodCallHandler { [weak self] (call, result) in
+            guard let self = self else {
+                result(nil)
+                return
+            }
+            if call.method == "silentHide" {
+                DispatchQueue.main.async {
+                    if FileManager.default.fileExists(atPath: self.hotplotUnlockedMarkerPath()) {
+                        self.hotplotChannel?.invokeMethod("lockAndHide", arguments: nil)
+                    }
+                    NSApplication.shared.hide(nil)
+                }
+                result(nil)
+            } else {
+                result(FlutterMethodNotImplemented)
+            }
+        }
         self.hotplotChannel = ch
 
-        // Native local mouse monitor ensures Ctrl+Option click in the bottom-left
-        // hot zone unlocks reliably even when WKWebView (AppKitView) is displayed.
+        // Native local mouse monitor ensures Ctrl+Option or Cmd+Option click
+        // in the bottom-left hot zone unlocks reliably over WKWebView.
         if hotplotMouseMonitor == nil {
-            hotplotMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            hotplotMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
                 guard let self = self, event.window === self else { return event }
-                let flags = event.modifierFlags.intersection([.control, .option])
-                if flags == [.control, .option] {
+                let mods = event.modifierFlags
+                let ctrlOpt = mods.intersection([.control, .option]) == [.control, .option]
+                let cmdOpt = mods.intersection([.command, .option]) == [.command, .option]
+                if ctrlOpt || cmdOpt {
                     let pt = event.locationInWindow
-                    // AppKit origin is bottom-left: matches Flutter left:0..52, bottom:48..88 (with small tolerance).
-                    if pt.x >= 0 && pt.x <= 56 && pt.y >= 44 && pt.y <= 92 {
+                    // AppKit origin is bottom-left: covers bottom-left 0..64 x 0..96.
+                    if pt.x >= 0 && pt.x <= 64 && pt.y >= 0 && pt.y <= 96 {
                         let unlocked = FileManager.default.fileExists(atPath: self.hotplotUnlockedMarkerPath())
                         if !unlocked {
                             DispatchQueue.main.async {

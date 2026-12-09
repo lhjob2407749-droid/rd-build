@@ -1175,33 +1175,15 @@ jobs:
           rm -rf ./dmg_stage
           mkdir -p ./dmg_stage
           ditto "$APP_DIR" "./dmg_stage/$APP_NAME"
-          cat > "./dmg_stage/首次安装点我.command" <<'EOF'
-          #!/bin/bash
-          set -e
-          SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
-          APP_SRC="$SRC_DIR/hotplot.app"
-          APP_DST="/Applications/hotplot.app"
-          if [ ! -d "$APP_SRC" ]; then
-            APP_SRC="$SRC_DIR/RustDesk.app"
-            APP_DST="/Applications/RustDesk.app"
-          fi
-          echo "正在安装到 $APP_DST ..."
-          rm -rf "$APP_DST"
-          ditto "$APP_SRC" "$APP_DST"
-          echo "正在解除 macOS 下载隔离并验证签名..."
-          xattr -cr "$APP_DST"
-          codesign --force --deep --sign - "$APP_DST" >/dev/null 2>&1 || true
-          echo "安装完成！正在启动..."
-          open "$APP_DST"
-          EOF
-          chmod +x "./dmg_stage/首次安装点我.command"
           cat > "./dmg_stage/安装说明.txt" <<'EOF'
           macOS 安装说明：
-          方式 1（推荐）：将 hotplot.app 拖入右侧 Applications 文件夹，然后在“终端”执行一次：
-            xattr -cr /Applications/hotplot.app
-          即可正常打开使用（未购买 Apple 开发者公证证书时，macOS 会拦截从网络下载的应用）。
-
-          方式 2：右键点击“首次安装点我.command” -> 打开，脚本会自动复制到应用程序并解除隔离后启动。
+          1. 将 hotplot.app 拖入右侧 Applications（应用程序）文件夹。
+          2. 首次打开如提示“Apple 无法验证”：
+             - 点弹窗“完成”（不要点移到废纸篓）
+             - 打开“系统设置 -> 隐私与安全性”，拉到底部点“仍要打开”即可（以后双击不再提示）。
+             或者在“终端”执行一次：
+               sudo xattr -rd com.apple.quarantine /Applications/hotplot.app
+          3. 解锁远程界面：按住 Command+Option 或 Control+Option 单击窗口左下角。
           EOF
 
           CREATE_DMG="$(command -v create-dmg)"
