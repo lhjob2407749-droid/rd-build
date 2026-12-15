@@ -3379,12 +3379,12 @@ impl LoginConfigHandler {
                 return None;
             }
         }
+        let allow_more = !crate::using_public_server() || self.direct == Some(true);
         let q = self.image_quality.clone();
         if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
             msg.image_quality = q.into();
         } else if q == "custom" {
             let config = self.load_config();
-            let allow_more = !crate::using_public_server() || self.direct == Some(true);
             let quality = if config.custom_image_quality.is_empty() {
                 50
             } else {
@@ -3395,15 +3395,23 @@ impl LoginConfigHandler {
                 quality
             };
             msg.custom_image_quality = quality << 8;
-            #[cfg(feature = "flutter")]
-            if let Some(custom_fps) = self.options.get("custom-fps") {
-                let mut custom_fps = custom_fps.parse().unwrap_or(30);
-                if !allow_more && custom_fps > 30 {
-                    custom_fps = 30;
-                }
-                msg.custom_fps = custom_fps;
-                *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
+        }
+        #[cfg(feature = "flutter")]
+        {
+            let default_fps = if allow_more { 60 } else { 30 };
+            let mut custom_fps = self
+                .options
+                .get("custom-fps")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(default_fps);
+            if custom_fps <= 5 {
+                custom_fps = default_fps;
             }
+            if !allow_more && custom_fps > 30 {
+                custom_fps = 30;
+            }
+            msg.custom_fps = custom_fps;
+            *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
         }
         let view_only = self.get_toggle_option("view-only");
         if view_only {

@@ -111,9 +111,6 @@ class _RemotePageState extends State<RemotePage>
   final _macOSFullScreenFocusRecovery = MacOSFullScreenFocusRecovery();
   bool _macOSExplicitFocusRequestPending = false;
   StreamSubscription<DesktopTabState>? _tabStateSubscription;
-  bool _backgroundFpsApplied = false;
-  int _tabFpsEpoch = 0;
-  int _savedCustomFps = 30;
   final _cursorOverImage = false.obs;
   late RxBool _showRemoteCursor;
   late RxBool _zoomCursor;
@@ -320,23 +317,10 @@ class _RemotePageState extends State<RemotePage>
   }
 
   Future<void> _onTabActivityChanged(bool selected) async {
-    final epoch = ++_tabFpsEpoch;
-    try {
-      if (!selected && !_backgroundFpsApplied) {
-        final raw = await bind.sessionGetOption(
-            sessionId: sessionId, arg: 'custom-fps');
-        if (!mounted || epoch != _tabFpsEpoch) return;
-        final saved = int.tryParse(raw ?? '');
-        _savedCustomFps =
-            saved != null && saved >= 5 && saved <= 120 ? saved : 30;
-        _backgroundFpsApplied = true;
-        await bind.sessionSetCustomFps(sessionId: sessionId, fps: 5);
-      } else if (selected && _backgroundFpsApplied) {
-        _backgroundFpsApplied = false;
-        await bind.sessionSetCustomFps(
-            sessionId: sessionId, fps: _savedCustomFps);
-      }
-    } catch (_) {}
+    // Do not downgrade custom-fps to 5 in background: sessionSetCustomFps persists
+    // to peers/<id>.toml and permanently locks future reconnects to 5 FPS when
+    // minimizing/hiding the remote window.
+    final _ = selected;
   }
 
   void _releaseMacOSRemoteInput() {
