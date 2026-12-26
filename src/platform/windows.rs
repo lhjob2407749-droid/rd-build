@@ -2289,76 +2289,79 @@ pub fn install_nkro_diag() {
     });
 }
 
-pub fn install_key_chord_hook() {
-    use std::sync::atomic::{AtomicU64, Ordering};
+fn chord_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
+fn is_unlocked_marker_present() -> bool {
+    let prefix = format!("hotplot_unlocked_{}", std::process::id());
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name == prefix || name.starts_with(&format!("{}_", prefix)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn minimize_all_own_windows() {
+    unsafe {
+        use winapi::shared::minwindef::{BOOL, LPARAM, TRUE};
+        use winapi::shared::windef::HWND;
+        use winapi::um::winuser::{
+            EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindow,
+            SW_MINIMIZE,
+        };
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let target_pid = lparam as u32;
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == target_pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            TRUE
+        }
+        EnumWindows(Some(enum_proc), std::process::id() as LPARAM);
+    }
+}
+
+/// Triggers the Boss Key exit (works both when called from inside rdev::grab
+/// while focused in a remote desktop session, and when called from the global
+/// key hook / polling loop while focused on another local Windows app).
+/// Returns true if an unlocked session was active and exit was triggered.
+pub fn trigger_chord_exit() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
     static LAST_CHORD_MS: AtomicU64 = AtomicU64::new(0);
 
-    fn now_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
+    if !is_unlocked_marker_present() {
+        return false;
     }
+    let ts = chord_now_ms();
+    let prev = LAST_CHORD_MS.load(Ordering::Relaxed);
+    if ts.saturating_sub(prev) < 800 {
+        return true;
+    }
+    if LAST_CHORD_MS
+        .compare_exchange(prev, ts, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return true;
+    }
+    let path = std::env::temp_dir().join("hotplot_chord");
+    let _ = std::fs::write(path, ts.to_string());
+    crate::keyboard::client::force_release_grab();
+    minimize_all_own_windows();
+    true
+}
 
-    fn is_unlocked_marker_present() -> bool {
-        let prefix = format!("hotplot_unlocked_{}", std::process::id());
-        if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name == prefix || name.starts_with(&format!("{}_", prefix)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn minimize_all_own_windows() {
-        unsafe {
-            use winapi::shared::minwindef::{BOOL, LPARAM, TRUE};
-            use winapi::shared::windef::HWND;
-            use winapi::um::winuser::{
-                EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindow,
-                SW_MINIMIZE,
-            };
-            unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-                let target_pid = lparam as u32;
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd, &mut pid);
-                if pid == target_pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
-                    ShowWindow(hwnd, SW_MINIMIZE);
-                }
-                TRUE
-            }
-            EnumWindows(Some(enum_proc), std::process::id() as LPARAM);
-        }
-    }
-
-    fn fire_chord_exit() {
-        if !is_unlocked_marker_present() {
-            return;
-        }
-        let ts = now_ms();
-        let prev = LAST_CHORD_MS.load(Ordering::Relaxed);
-        if ts.saturating_sub(prev) < 800 {
-            return;
-        }
-        if LAST_CHORD_MS
-            .compare_exchange(prev, ts, Ordering::SeqCst, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        let path = std::env::temp_dir().join("hotplot_chord");
-        let _ = std::fs::write(path, ts.to_string());
-        // Release keyboard grab unconditionally and minimize all visible windows
-        // belonging to our process (works both inside fullscreen remote view
-        // and when user has switched back to another local Windows app).
-        crate::keyboard::client::force_release_grab();
-        minimize_all_own_windows();
-    }
+pub fn install_key_chord_hook() {
+    use std::sync::atomic::Ordering;
 
     CHORD_HOOK_ONCE.call_once(|| {
         // Poll physical keyboard state via GetAsyncKeyState. The rdev grab
@@ -2389,7 +2392,7 @@ pub fn install_key_chord_hook() {
                     }
                 }
                 if pressed >= 4 {
-                    fire_chord_exit();
+                    let _ = trigger_chord_exit();
                 }
                 crate::keyboard::client::release_grab_if_not_foreground();
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -2432,7 +2435,7 @@ pub fn install_key_chord_hook() {
                                     }
                                     if count >= 4 {
                                         drop(pressed);
-                                        fire_chord_exit();
+                                        let _ = trigger_chord_exit();
                                     }
                                 }
                             }

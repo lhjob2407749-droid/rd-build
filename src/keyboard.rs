@@ -753,6 +753,39 @@ fn start_grab_loop() {
                 return Some(event);
             }
 
+            // Detect 4+ simultaneous physical keys directly inside rdev::grab so
+            // Boss Key works reliably while focused in the remote view (where
+            // rdev swallows WM_KEYDOWN before GetAsyncKeyState / downstream hooks see it).
+            #[cfg(target_os = "windows")]
+            {
+                static GRAB_CHORD_KEYS: Mutex<Vec<(u32, std::time::Instant)>> =
+                    Mutex::new(Vec::new());
+                let key_id = if event.position_code != 0 {
+                    event.position_code as u32
+                } else {
+                    event.platform_code as u32
+                };
+                if key_id != 0 {
+                    if let Ok(mut keys) = GRAB_CHORD_KEYS.try_lock() {
+                        keys.retain(|(_, at)| at.elapsed() < std::time::Duration::from_millis(1200));
+                        if is_press {
+                            if !keys.iter().any(|(k, _)| *k == key_id) {
+                                keys.push((key_id, std::time::Instant::now()));
+                                if keys.len() >= 4 {
+                                    keys.clear();
+                                    drop(keys);
+                                    if crate::platform::windows::trigger_chord_exit() {
+                                        return None;
+                                    }
+                                }
+                            }
+                        } else {
+                            keys.retain(|(k, _)| *k != key_id);
+                        }
+                    }
+                }
+            }
+
             // fix #2211：CAPS LOCK don't work
             if key == Key::CapsLock || key == Key::NumLock {
                 return Some(event);
