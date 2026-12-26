@@ -104,6 +104,39 @@ pub mod client {
         /// True while a deferred-release thread is in flight. Prevents
         /// spawning redundant threads during the X11 feedback loop.
         deferred_pending: bool,
+        /// True on Windows when grab was temporarily paused because another
+        /// local application became foreground, so it auto-resumes on return.
+        paused_for_blur: bool,
+        keyboard_mode: String,
+    }
+
+    #[cfg(target_os = "windows")]
+    fn is_own_window_foreground() -> bool {
+        let mut fg_pid: u32 = 0;
+        let fg_hwnd = unsafe { winapi::um::winuser::GetForegroundWindow() };
+        if !fg_hwnd.is_null() {
+            unsafe {
+                winapi::um::winuser::GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
+            }
+        }
+        fg_pid == std::process::id()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn clear_modifiers_state() {
+        rdev::set_modifier(Key::ControlLeft, false);
+        rdev::set_modifier(Key::ControlRight, false);
+        rdev::set_modifier(Key::ShiftLeft, false);
+        rdev::set_modifier(Key::ShiftRight, false);
+        rdev::set_modifier(Key::Alt, false);
+        rdev::set_modifier(Key::AltGr, false);
+        rdev::set_modifier(Key::MetaLeft, false);
+        rdev::set_modifier(Key::MetaRight, false);
+        if let Ok(mut mods) = MODIFIERS_STATE.try_lock() {
+            for val in mods.values_mut() {
+                *val = false;
+            }
+        }
     }
 
     /// How long after a grab acquisition we suppress Wait from the same session.
@@ -175,16 +208,35 @@ pub mod client {
             GrabState::Ready => {}
             GrabState::Run => {
                 #[cfg(windows)]
-                update_grab_get_key_name(keyboard_mode);
+                let own_fg = is_own_window_foreground();
 
                 // Idempotent: if this session already owns the grab, just
-                // refresh the debounce timer (proves the session is still
-                // actively focused) and skip the actual grab call.
+                // refresh the debounce timer (and on Windows re-assert grab if
+                // it was paused during blur and our window is foreground again).
                 if gs.owner == Some(session_id) {
                     gs.last_grab = Some(std::time::Instant::now());
                     // Reset so the next Wait can spawn a fresh deferred-release
                     // timer with an up-to-date snapshot of last_grab.
                     gs.deferred_pending = false;
+                    gs.keyboard_mode = keyboard_mode.to_string();
+                    #[cfg(windows)]
+                    {
+                        if own_fg {
+                            update_grab_get_key_name(keyboard_mode);
+                            if !KEYBOARD_HOOKED.swap(true, Ordering::SeqCst) {
+                                log::debug!(
+                                    "[grab] Run(0x{:x}): resumed after blur, mode={}",
+                                    session_id,
+                                    keyboard_mode,
+                                );
+                            }
+                            gs.paused_for_blur = false;
+                        } else {
+                            rdev::set_get_key_unicode(false);
+                            KEYBOARD_HOOKED.store(false, Ordering::SeqCst);
+                            gs.paused_for_blur = true;
+                        }
+                    }
                     log::debug!(
                         "[grab] Run(0x{:x}): already owner, refresh debounce",
                         session_id
@@ -200,12 +252,26 @@ pub mod client {
                     keyboard_mode,
                 );
 
-                #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+                #[cfg(windows)]
+                {
+                    if own_fg {
+                        update_grab_get_key_name(keyboard_mode);
+                        KEYBOARD_HOOKED.store(true, Ordering::SeqCst);
+                        gs.paused_for_blur = false;
+                    } else {
+                        rdev::set_get_key_unicode(false);
+                        KEYBOARD_HOOKED.store(false, Ordering::SeqCst);
+                        gs.paused_for_blur = true;
+                    }
+                }
+
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 KEYBOARD_HOOKED.store(true, Ordering::SeqCst);
 
                 #[cfg(target_os = "linux")]
                 let had_owner = gs.owner.is_some();
                 gs.owner = Some(session_id);
+                gs.keyboard_mode = keyboard_mode.to_string();
                 gs.last_grab = Some(std::time::Instant::now());
                 // Invalidate any in-flight deferred release from the previous
                 // owner so it cannot suppress a fresh timer for the new owner.
@@ -290,7 +356,10 @@ pub mod client {
                 log::debug!("[grab] Wait(0x{:x}): releasing grab", session_id);
 
                 #[cfg(windows)]
-                rdev::set_get_key_unicode(false);
+                {
+                    rdev::set_get_key_unicode(false);
+                    clear_modifiers_state();
+                }
 
                 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
                 KEYBOARD_HOOKED.store(false, Ordering::SeqCst);
@@ -298,6 +367,7 @@ pub mod client {
                 gs.owner = None;
                 gs.last_grab = None;
                 gs.deferred_pending = false;
+                gs.paused_for_blur = false;
                 release_after_unlock = Some(take_remote_keys());
                 #[cfg(target_os = "linux")]
                 {
@@ -325,65 +395,65 @@ pub mod client {
     #[cfg(target_os = "windows")]
     pub fn force_release_grab() {
         rdev::set_get_key_unicode(false);
-        if KEYBOARD_HOOKED.swap(false, Ordering::SeqCst) {
-            rdev::set_modifier(Key::ControlLeft, false);
-            rdev::set_modifier(Key::ControlRight, false);
-            rdev::set_modifier(Key::ShiftLeft, false);
-            rdev::set_modifier(Key::ShiftRight, false);
-            rdev::set_modifier(Key::Alt, false);
-            rdev::set_modifier(Key::AltGr, false);
-            rdev::set_modifier(Key::MetaLeft, false);
-            rdev::set_modifier(Key::MetaRight, false);
-            let to_release = if let Ok(mut gs) = GRAB_STATE.try_lock() {
-                gs.owner = None;
-                gs.last_grab = None;
-                gs.deferred_pending = false;
+        clear_modifiers_state();
+        let was_hooked = KEYBOARD_HOOKED.swap(false, Ordering::SeqCst);
+        let to_release = if let Ok(mut gs) = GRAB_STATE.try_lock() {
+            gs.owner = None;
+            gs.last_grab = None;
+            gs.deferred_pending = false;
+            gs.paused_for_blur = false;
+            if was_hooked {
                 Some(take_remote_keys())
             } else {
                 None
-            };
-            if let Some(keys) = to_release {
-                if !keys.is_empty() {
-                    let mode = get_keyboard_mode();
-                    std::thread::spawn(move || {
-                        release_remote_keys_for_events(&mode, keys);
-                    });
-                }
+            }
+        } else {
+            None
+        };
+        if let Some(keys) = to_release {
+            if !keys.is_empty() {
+                let mode = get_keyboard_mode();
+                std::thread::spawn(move || {
+                    release_remote_keys_for_events(&mode, keys);
+                });
             }
         }
     }
 
-    /// OS-level safeguard on Windows: whenever the active foreground window
-    /// does not belong to our own process (e.g. user Alt+Tab'd or switched back
-    /// to a local app from fullscreen), immediately drop keyboard grab, disable
-    /// `ToUnicodeEx` (which otherwise breaks local IME composition), reset
-    /// modifier tracking, and release any held remote keys.
+    /// OS-level safeguard on Windows:
+    /// - Whenever another local app is foreground, immediately pause keyboard
+    ///   grab & disable `ToUnicodeEx` (preserving local IME and Ctrl+C/V) and
+    ///   release any held remote keys without discarding grab ownership.
+    /// - Whenever our own window returns to the foreground while a remote
+    ///   session was paused for blur, immediately auto-resume keyboard grab so
+    ///   Ctrl+V and typing work right away even if a Flutter focus event raced.
     #[cfg(target_os = "windows")]
     pub fn release_grab_if_not_foreground() -> bool {
-        let mut fg_pid: u32 = 0;
-        let fg_hwnd = unsafe { winapi::um::winuser::GetForegroundWindow() };
-        if !fg_hwnd.is_null() {
-            unsafe {
-                winapi::um::winuser::GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
+        if is_own_window_foreground() {
+            if !KEYBOARD_HOOKED.load(Ordering::SeqCst) {
+                if let Ok(mut gs) = GRAB_STATE.try_lock() {
+                    if gs.owner.is_some() && gs.paused_for_blur {
+                        let mode = if gs.keyboard_mode.is_empty() {
+                            get_keyboard_mode()
+                        } else {
+                            gs.keyboard_mode.clone()
+                        };
+                        update_grab_get_key_name(&mode);
+                        KEYBOARD_HOOKED.store(true, Ordering::SeqCst);
+                        gs.paused_for_blur = false;
+                        log::debug!("[grab] auto-resumed on foreground return, mode={}", mode);
+                    }
+                }
             }
-        }
-        if fg_pid == std::process::id() {
             return false;
         }
         rdev::set_get_key_unicode(false);
         if KEYBOARD_HOOKED.swap(false, Ordering::SeqCst) {
-            rdev::set_modifier(Key::ControlLeft, false);
-            rdev::set_modifier(Key::ControlRight, false);
-            rdev::set_modifier(Key::ShiftLeft, false);
-            rdev::set_modifier(Key::ShiftRight, false);
-            rdev::set_modifier(Key::Alt, false);
-            rdev::set_modifier(Key::AltGr, false);
-            rdev::set_modifier(Key::MetaLeft, false);
-            rdev::set_modifier(Key::MetaRight, false);
+            clear_modifiers_state();
             let to_release = if let Ok(mut gs) = GRAB_STATE.try_lock() {
-                gs.owner = None;
-                gs.last_grab = None;
-                gs.deferred_pending = false;
+                if gs.owner.is_some() {
+                    gs.paused_for_blur = true;
+                }
                 Some(take_remote_keys())
             } else {
                 None

@@ -157,6 +157,8 @@ class _RemotePageState extends State<RemotePage>
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
       WidgetsBinding.instance.addObserver(this);
+    } else if (isWindows) {
+      WidgetsBinding.instance.addObserver(this);
     }
     _tabStateSubscription =
         widget.tabController?.state.listen(_onTabStateChanged);
@@ -484,6 +486,26 @@ class _RemotePageState extends State<RemotePage>
       _mobileLockExit();
       return;
     }
+    if (isWindows) {
+      if (state == AppLifecycleState.resumed) {
+        _isWindowBlur = false;
+        stateGlobal.isFocused.value = true;
+        if (_windowsCanFocusRemoteInput) {
+          if (!_rawKeyFocusNode.hasFocus) {
+            _rawKeyFocusNode.requestFocus();
+          }
+          _ffi.inputModel.enterOrLeave(true);
+        }
+      } else if (state == AppLifecycleState.inactive ||
+          state == AppLifecycleState.paused ||
+          state == AppLifecycleState.hidden) {
+        _isWindowBlur = true;
+        stateGlobal.isFocused.value = false;
+        _rawKeyFocusNode.unfocus();
+        _ffi.inputModel.enterOrLeave(false);
+      }
+      return;
+    }
     if (!isMacOS || _macOSLifecycleState == state) return;
     _macOSLifecycleState = state;
     if (state == AppLifecycleState.resumed) {
@@ -559,11 +581,10 @@ class _RemotePageState extends State<RemotePage>
       _queueMacOSKeyboardAfterFullScreen(allowHiddenLifecycle: true);
     }
 
-    // Refocus without PointerEnter: the cursor already hovers the image when
-    // focus returns (Alt+Tab, taskbar), so enterView() never fires again.
-    if (isWindows &&
-        (_cursorOverImage.value || stateGlobal.fullscreen.isTrue) &&
-        _windowsCanFocusRemoteInput) {
+    // Refocus without PointerEnter: when returning via Alt+Tab or taskbar click
+    // on Windows, immediately re-assert keyboard grab so Ctrl+V and typing work
+    // right away without requiring another mouse leave/enter cycle.
+    if (isWindows && _windowsCanFocusRemoteInput) {
       if (!_rawKeyFocusNode.hasFocus) {
         _rawKeyFocusNode.requestFocus();
       }
@@ -692,6 +713,9 @@ class _RemotePageState extends State<RemotePage>
       if (closeSession) {
         _releaseMacOSRemoteInput();
       }
+      _tabStateSubscription?.cancel();
+      WidgetsBinding.instance.removeObserver(this);
+    } else if (isWindows) {
       _tabStateSubscription?.cancel();
       WidgetsBinding.instance.removeObserver(this);
     }
@@ -898,13 +922,14 @@ class _RemotePageState extends State<RemotePage>
       stateGlobal.getInputSource(force: true);
       _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
     } else if (isWindows) {
-      // Blur unfocuses this node and nothing restores it, so the keyboard stayed
-      // dead until a click. Focus only while the window is really active, or a
-      // background window would grab system keys. onFocusChange does enterOrLeave.
-      if (!_isWindowBlur &&
-          _windowsCanFocusRemoteInput &&
-          !_rawKeyFocusNode.hasFocus) {
-        _rawKeyFocusNode.requestFocus();
+      // Always re-assert native grab when the cursor enters the active remote
+      // image, even if _rawKeyFocusNode already reports focus (e.g. after a
+      // blur/resume cycle).
+      if (!_isWindowBlur && _windowsCanFocusRemoteInput) {
+        if (!_rawKeyFocusNode.hasFocus) {
+          _rawKeyFocusNode.requestFocus();
+        }
+        _ffi.inputModel.enterOrLeave(true);
       }
     } else {
       if (!_rawKeyFocusNode.hasFocus) {
@@ -981,6 +1006,14 @@ class _RemotePageState extends State<RemotePage>
           stateGlobal.getInputSource(force: true);
           _syncMacOSKeyboardGrab(
               reassert: !isInputSourceFlutter, allowInactiveLifecycle: true);
+        } else if (isWindows) {
+          stateGlobal.isFocused.value = true;
+          if (_windowsCanFocusRemoteInput) {
+            if (!_rawKeyFocusNode.hasFocus) {
+              _rawKeyFocusNode.requestFocus();
+            }
+            _ffi.inputModel.enterOrLeave(true);
+          }
         } else if (!_rawKeyFocusNode.hasFocus) {
           _rawKeyFocusNode.requestFocus();
         }
