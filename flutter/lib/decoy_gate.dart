@@ -31,12 +31,16 @@ class DecoyGate extends StatefulWidget {
   const DecoyGate(
       {super.key,
       required this.child,
+      this.unlockedBuilder,
       this.unlockedAtStart = false,
       this.chordExit = false,
       this.closeWindowOnExit = false,
       this.onExit});
 
   final Widget child;
+  /// When provided (e.g. mobile), the unlocked subtree is mounted lazily only
+  /// after unlock so setup/permission flows never run over the decoy page.
+  final WidgetBuilder? unlockedBuilder;
   final bool unlockedAtStart;
   final bool chordExit;
 
@@ -44,6 +48,10 @@ class DecoyGate extends StatefulWidget {
   /// entirely instead of showing the decoy inside it.
   final bool closeWindowOnExit;
   final void Function()? onExit;
+
+  /// Temporarily disables mobile auto-lock on backgrounding (e.g. while the
+  /// user switches to Android Settings to grant Accessibility / Screen Capture).
+  static bool suspendAutoLock = false;
 
   static void lockMain() => _DecoyGateState._lockMainStatic();
 
@@ -546,7 +554,9 @@ class _DecoyGateState extends State<DecoyGate>
         }
       } else if (!Platform.isWindows ||
           !(widget.chordExit || widget.closeWindowOnExit)) {
-        _lock();
+        if (!DecoyGate.suspendAutoLock) {
+          _lock();
+        }
       }
     } else if (state == AppLifecycleState.resumed) {
       if (_lockOnResume) {
@@ -767,7 +777,11 @@ class _DecoyGateState extends State<DecoyGate>
                           ? 30
                           : 0),
                   child: Listener(
-                    child: widget.child,
+                    child: widget.unlockedBuilder != null
+                        ? (_unlocked
+                            ? widget.unlockedBuilder!(context)
+                            : const SizedBox.shrink())
+                        : widget.child,
                   ),
                 ),
               ),

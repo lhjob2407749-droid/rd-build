@@ -242,12 +242,8 @@ pub fn changes_password(value: &str) -> bool {
         return false;
     }
     let (password, salt) = Config::get_local_permanent_password_storage_and_salt();
-    // Match the setter's no-op cases; existing local passwords are re-encrypted.
-    if !password.is_empty() {
-        return true;
-    }
     if value.is_empty() {
-        return false;
+        return !password.is_empty();
     }
     let (h1, salt) = normalize(Password { password, salt }, false);
     h1.map(|h1| !utils::memcmp(&h1, &config::compute_permanent_password_h1(value, &salt)))

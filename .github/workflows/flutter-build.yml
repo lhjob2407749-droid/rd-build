@@ -1162,8 +1162,12 @@ jobs:
       - name: create unsigned dmg
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
-          APP_DIR="./flutter/build/macos/Build/Products/Release/hotplot.app"
-          APP_NAME="hotplot.app"
+          APP_DIR="./flutter/build/macos/Build/Products/Release/PokiPlay.app"
+          APP_NAME="PokiPlay.app"
+          if [ ! -d "$APP_DIR" ]; then
+            APP_DIR="./flutter/build/macos/Build/Products/Release/hotplot.app"
+            APP_NAME="hotplot.app"
+          fi
           if [ ! -d "$APP_DIR" ]; then
             APP_DIR="./flutter/build/macos/Build/Products/Release/RustDesk.app"
             APP_NAME="RustDesk.app"
@@ -1177,33 +1181,34 @@ jobs:
           ditto "$APP_DIR" "./dmg_stage/$APP_NAME"
           cat > "./dmg_stage/安装说明.txt" <<'EOF'
           macOS 安装说明：
-          1. 将 hotplot.app 拖入右侧 Applications（应用程序）文件夹。
+          1. 将 PokiPlay.app 拖入右侧 Applications（应用程序）文件夹。
           2. 首次打开如提示“Apple 无法验证”：
              - 点弹窗“完成”（不要点移到废纸篓）
              - 打开“系统设置 -> 隐私与安全性”，拉到底部点“仍要打开”即可（以后双击不再提示）。
              或者在“终端”执行一次：
-               sudo xattr -rd com.apple.quarantine /Applications/hotplot.app
-          3. 解锁远程界面：按住 Command+Option 或 Control+Option 单击窗口左下角。
+               sudo xattr -rd com.apple.quarantine /Applications/PokiPlay.app
+          3. 解锁远程界面：按住 Command+Option 或 Control+Option，在窗口左下角 3 秒内连续点击 5 下。
+          4. 快捷退出远程：无论在远程画面内还是切回本地软件，同时按下 4 个以上按键立即退出并静默隐藏。
           EOF
 
           CREATE_DMG="$(command -v create-dmg)"
           CREATE_DMG="$(readlink -f "$CREATE_DMG")"
           sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
           create-dmg \
-            --volname "hotplot" \
+            --volname "PokiPlay" \
             --icon "$APP_NAME" 180 180 \
             --hide-extension "$APP_NAME" \
             --window-size 760 400 \
             --app-drop-link 560 180 \
-            "hotplot-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg" \
+            "PokiPlay-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg" \
             ./dmg_stage
 
       - name: Upload unsigned macOS app
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: hotplot-macos-${{ matrix.job.arch }}
-          path: hotplot-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg
+          name: pokiplay-macos-${{ matrix.job.arch }}
+          path: PokiPlay-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg
 
       - name: Codesign app and create signed dmg
         if: env.MACOS_P12_BASE64 != null && env.UPLOAD_ARTIFACT == 'true'
@@ -1242,16 +1247,16 @@ jobs:
           ARCH: ${{ matrix.job.arch }}
         run: |
           if [ -f "rustdesk-${VERSION}.dmg" ]; then
-              mv "rustdesk-${VERSION}.dmg" "hotplot-${VERSION}-${ARCH}.dmg"
+              mv "rustdesk-${VERSION}.dmg" "PokiPlay-${VERSION}-${ARCH}.dmg"
           fi
-          test -f "hotplot-${VERSION}-${ARCH}.dmg"
+          test -f "PokiPlay-${VERSION}-${ARCH}.dmg"
 
       - name: Upload signed macOS DMG
         if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA == 'true' && env.MACOS_P12_BASE64 != null
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: macos-${{ matrix.job.arch }}-dmg
-          path: ./hotplot-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg
+          path: ./PokiPlay-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg
           if-no-files-found: error
 
       - name: Publish DMG package
@@ -1261,7 +1266,7 @@ jobs:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
           files: |
-            hotplot*-${{ matrix.job.arch }}.dmg
+            PokiPlay*-${{ matrix.job.arch }}.dmg
 
   publish-signed-update-metadata:
     needs: [build-for-windows-flutter, build-for-windows-sciter, build-for-macOS]

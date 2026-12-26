@@ -43,24 +43,6 @@ class HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     initPages();
-    if (isAndroid &&
-        !bind.isOutgoingOnly() &&
-        bind.mainGetLocalOption(key: 'mobile-setup-done') == 'Y') {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _autoStartServer();
-      });
-    }
-  }
-
-  Future<void> _autoStartServer() async {
-    try {
-      await gFFI.serverModel.checkRequestNotificationPermission();
-      if (!gFFI.serverModel.isStart) {
-        await gFFI.serverModel.startService();
-      }
-    } catch (e) {
-      debugPrint('auto start server failed: $e');
-    }
   }
 
   void initPages() {
@@ -168,7 +150,7 @@ class HomePageState extends State<HomePage> {
         ],
       );
     }
-    return Text(bind.mainGetAppNameSync());
+    return const Text(kAppDisplayName);
   }
 }
 

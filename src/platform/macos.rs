@@ -2298,26 +2298,27 @@ fn hotplot_is_unlocked() -> bool {
     false
 }
 
-fn hotplot_fire_chord() {
+pub fn trigger_chord_exit() -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST_CHORD_MS: AtomicU64 = AtomicU64::new(0);
 
     if !hotplot_is_unlocked() {
-        return;
+        return false;
     }
     let ts = hotplot_now_ms();
     let prev = LAST_CHORD_MS.load(Ordering::Relaxed);
-    if ts.saturating_sub(prev) < 1000 {
-        return;
+    if ts.saturating_sub(prev) < 800 {
+        return true;
     }
     if LAST_CHORD_MS
         .compare_exchange(prev, ts, Ordering::SeqCst, Ordering::Relaxed)
         .is_err()
     {
-        return;
+        return true;
     }
     let path = hotplot_evt_file("hotplot_chord");
     let _ = std::fs::write(path, ts.to_string());
+    true
 }
 
 fn hotplot_diag(line: &str) {
@@ -2359,7 +2360,7 @@ pub fn install_hotplot_monitors() {
                     }
                 }
                 if pressed >= 4 {
-                    hotplot_fire_chord();
+                    let _ = trigger_chord_exit();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
@@ -2392,7 +2393,7 @@ pub fn install_hotplot_monitors() {
                                 pressed.push((code, std::time::Instant::now()));
                                 if pressed.len() >= 4 {
                                     drop(pressed);
-                                    hotplot_fire_chord();
+                                    let _ = trigger_chord_exit();
                                 }
                             }
                         }

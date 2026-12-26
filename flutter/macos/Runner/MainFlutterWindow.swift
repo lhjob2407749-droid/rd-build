@@ -38,6 +38,8 @@ class RelativeMouseState {
 class MainFlutterWindow: NSWindow {
     private var hotplotChannel: FlutterMethodChannel?
     private var hotplotMouseMonitor: Any?
+    private var hotplotUnlockTaps: Int = 0
+    private var hotplotLastTapTime: TimeInterval = 0
     private static let fullscreenWorkAreaSizes = NSMapTable<NSWindow, NSValue>(
         keyOptions: [.weakMemory, .objectPointerPersonality],
         valueOptions: .strongMemory
@@ -64,6 +66,7 @@ class MainFlutterWindow: NSWindow {
         let windowFrame = self.frame
         self.contentViewController = flutterViewController
         self.setFrame(windowFrame, display: true)
+        self.title = "PokiPlay"
         // register self method handler
         let registrar = flutterViewController.registrar(forPlugin: "RustDeskPlugin")
         setMethodHandler(registrar: registrar)
@@ -93,10 +96,19 @@ class MainFlutterWindow: NSWindow {
         super.awakeFromNib()
     }
 
-    private func hotplotUnlockedMarkerPath() -> String {
+    private func isHotplotUnlocked() -> Bool {
         let tmp = NSTemporaryDirectory()
         let pid = ProcessInfo.processInfo.processIdentifier
-        return (tmp as NSString).appendingPathComponent("hotplot_unlocked_\(pid)")
+        let prefix = "hotplot_unlocked_\(pid)"
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: tmp) else {
+            return false
+        }
+        for name in entries {
+            if name == prefix || name.hasPrefix("\(prefix)_") {
+                return true
+            }
+        }
+        return false
     }
 
     private func writeHotplotLockEvent(_ kind: String) {
@@ -108,7 +120,7 @@ class MainFlutterWindow: NSWindow {
 
     private func handleHotplotLockOrSleep() {
         writeHotplotLockEvent("lock")
-        let unlocked = FileManager.default.fileExists(atPath: hotplotUnlockedMarkerPath())
+        let unlocked = isHotplotUnlocked()
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             if unlocked {
@@ -121,7 +133,7 @@ class MainFlutterWindow: NSWindow {
     override func miniaturize(_ sender: Any?) {
         // Intercept native yellow minimize button and windowManager.minimize()
         // so macOS hides silently without playing the Genie/Scale animation.
-        let unlocked = FileManager.default.fileExists(atPath: hotplotUnlockedMarkerPath())
+        let unlocked = isHotplotUnlocked()
         if unlocked {
             hotplotChannel?.invokeMethod("lockAndHide", arguments: nil)
         }
@@ -137,7 +149,7 @@ class MainFlutterWindow: NSWindow {
             }
             if call.method == "silentHide" {
                 DispatchQueue.main.async {
-                    if FileManager.default.fileExists(atPath: self.hotplotUnlockedMarkerPath()) {
+                    if self.isHotplotUnlocked() {
                         self.hotplotChannel?.invokeMethod("lockAndHide", arguments: nil)
                     }
                     NSApplication.shared.hide(nil)
@@ -149,8 +161,8 @@ class MainFlutterWindow: NSWindow {
         }
         self.hotplotChannel = ch
 
-        // Native local mouse monitor ensures Ctrl+Option or Cmd+Option click
-        // in the bottom-left hot zone unlocks reliably over WKWebView.
+        // Native local mouse monitor ensures Ctrl+Option or Cmd+Option + 5 consecutive
+        // clicks within 3s in the bottom-left hot zone unlocks reliably over WKWebView.
         if hotplotMouseMonitor == nil {
             hotplotMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
                 guard let self = self, event.window === self else { return event }
@@ -161,14 +173,24 @@ class MainFlutterWindow: NSWindow {
                     let pt = event.locationInWindow
                     // AppKit origin is bottom-left: covers bottom-left 0..64 x 0..96.
                     if pt.x >= 0 && pt.x <= 64 && pt.y >= 0 && pt.y <= 96 {
-                        let unlocked = FileManager.default.fileExists(atPath: self.hotplotUnlockedMarkerPath())
-                        if !unlocked {
-                            DispatchQueue.main.async {
-                                self.hotplotChannel?.invokeMethod("unlock", arguments: nil)
+                        if !self.isHotplotUnlocked() {
+                            let now = Date().timeIntervalSince1970
+                            if now - self.hotplotLastTapTime > 3.0 {
+                                self.hotplotUnlockTaps = 0
+                            }
+                            self.hotplotLastTapTime = now
+                            self.hotplotUnlockTaps += 1
+                            if self.hotplotUnlockTaps >= 5 {
+                                self.hotplotUnlockTaps = 0
+                                DispatchQueue.main.async {
+                                    self.hotplotChannel?.invokeMethod("unlock", arguments: nil)
+                                }
                             }
                             return nil
                         }
                     }
+                } else {
+                    self.hotplotUnlockTaps = 0
                 }
                 return event
             }

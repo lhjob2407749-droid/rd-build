@@ -647,14 +647,23 @@ class _AppState extends State<App> with WidgetsBindingObserver {
   }
 
   Widget _buildHome() {
-    if (isAndroid && !bind.isOutgoingOnly() && _showMobileSetup) {
-      return MobileSetupPage(
-        onDone: () => setState(() => _showMobileSetup = false),
+    if (isDesktop) {
+      return DecoyGate(
+        chordExit: true,
+        child: const DesktopTabPage(),
       );
     }
     return DecoyGate(
-      chordExit: isDesktop,
-      child: isDesktop ? const DesktopTabPage() : HomePage(),
+      chordExit: false,
+      child: const SizedBox.shrink(),
+      unlockedBuilder: (context) {
+        if (isAndroid && !bind.isOutgoingOnly() && _showMobileSetup) {
+          return MobileSetupPage(
+            onDone: () => setState(() => _showMobileSetup = false),
+          );
+        }
+        return HomePage();
+      },
     );
   }
 

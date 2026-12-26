@@ -938,6 +938,9 @@ void setPasswordDialog({VoidCallback? notEmptyCallback}) async {
         });
         return;
       }
+      if (isAndroid) {
+        await bind.mainSetLocalOption(key: 'mobile-auto-password', value: pass);
+      }
       if (pass.isNotEmpty) {
         notEmptyCallback?.call();
       }
@@ -1068,6 +1071,10 @@ void setPasswordDialog({VoidCallback? notEmptyCallback}) async {
                 errMsg0 = '${translate('Prompt')}: ${translate("Failed")}';
               });
               return;
+            }
+            if (isAndroid) {
+              await bind.mainSetLocalOption(
+                  key: 'mobile-auto-password', value: '');
             }
             close();
           },

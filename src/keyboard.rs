@@ -825,8 +825,8 @@ fn start_grab_loop() {
 
             // Detect 4+ simultaneous physical keys directly inside rdev::grab so
             // Boss Key works reliably while focused in the remote view (where
-            // rdev swallows WM_KEYDOWN before GetAsyncKeyState / downstream hooks see it).
-            #[cfg(target_os = "windows")]
+            // rdev swallows keydown before downstream hooks see it).
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
                 static GRAB_CHORD_KEYS: Mutex<Vec<(u32, std::time::Instant)>> =
                     Mutex::new(Vec::new());
@@ -844,7 +844,12 @@ fn start_grab_loop() {
                                 if keys.len() >= 4 {
                                     keys.clear();
                                     drop(keys);
+                                    #[cfg(target_os = "windows")]
                                     if crate::platform::windows::trigger_chord_exit() {
+                                        return None;
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    if crate::platform::macos::trigger_chord_exit() {
                                         return None;
                                     }
                                 }

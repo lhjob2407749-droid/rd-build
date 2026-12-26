@@ -854,7 +854,9 @@ def build_flutter_dmg(version, features):
     system2(
         f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH={only_active} flutter build macos --release')
     rel_dir = './build/macos/Build/Products/Release'
-    app_path = os.path.join(rel_dir, 'hotplot.app')
+    app_path = os.path.join(rel_dir, 'PokiPlay.app')
+    if not os.path.exists(app_path):
+        app_path = os.path.join(rel_dir, 'hotplot.app')
     if not os.path.exists(app_path):
         app_path = os.path.join(rel_dir, 'RustDesk.app')
     system2(f'cp -rf ../target/release/service "{app_path}/Contents/MacOS/"')

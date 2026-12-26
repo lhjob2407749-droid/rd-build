@@ -6,10 +6,13 @@ import 'package:flutter/services.dart';
 
 import '../../common.dart';
 import '../../consts.dart';
+import '../../decoy_gate.dart';
+import '../../desktop/pages/desktop_home_page.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
 
 const _kMobileSetupDone = 'mobile-setup-done';
+const _kMobileAutoPasswordKey = 'mobile-auto-password';
 
 class MobileSetupPage extends StatefulWidget {
   const MobileSetupPage({super.key, required this.onDone});
@@ -23,6 +26,7 @@ class MobileSetupPage extends StatefulWidget {
 class _MobileSetupPageState extends State<MobileSetupPage>
     with WidgetsBindingObserver {
   String _password = '';
+  bool _hasPermanentPassword = false;
   String _id = '';
   bool _booting = true;
   bool _preparingCapture = false;
@@ -31,6 +35,8 @@ class _MobileSetupPageState extends State<MobileSetupPage>
   @override
   void initState() {
     super.initState();
+    // Do not lock back to Poki while user grants Accessibility / Screen Capture.
+    DecoyGate.suspendAutoLock = true;
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _bootstrap());
     _poll = Timer.periodic(const Duration(seconds: 1), (_) async {
@@ -45,6 +51,7 @@ class _MobileSetupPageState extends State<MobileSetupPage>
 
   @override
   void dispose() {
+    DecoyGate.suspendAutoLock = false;
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
     super.dispose();
@@ -57,52 +64,85 @@ class _MobileSetupPageState extends State<MobileSetupPage>
     }
   }
 
+  String _generateStrongPassword() {
+    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const lower = 'abcdefghijkmnopqrstuvwxyz';
+    const digits = '23456789';
+    const all = '$upper$lower$digits';
+    final rnd = Random.secure();
+    final chars = <String>[
+      upper[rnd.nextInt(upper.length)],
+      lower[rnd.nextInt(lower.length)],
+      digits[rnd.nextInt(digits.length)],
+      for (var i = 0; i < 5; i++) all[rnd.nextInt(all.length)],
+    ];
+    chars.shuffle(rnd);
+    return chars.join();
+  }
+
   Future<void> _bootstrap() async {
     try {
-      await gFFI.serverModel.checkRequestNotificationPermission();
       await _ensurePassword();
-      await AndroidPermissionManager.request(kRequestIgnoreBatteryOptimizations)
-          .timeout(const Duration(seconds: 12), onTimeout: () => false);
-      await AndroidPermissionManager.request(kRecordAudio)
-          .timeout(const Duration(seconds: 20), onTimeout: () => false);
-      if (!gFFI.serverModel.isStart) {
-        await gFFI.serverModel.startService();
-      }
-      if (bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) != 'Y') {
-        await gFFI.serverModel
-            .checkFloatingWindowPermission()
-            .timeout(const Duration(seconds: 10), onTimeout: () => false);
+      final id = await bind.mainGetMyId();
+      if (mounted && id.isNotEmpty) {
+        setState(() => _id = id);
       }
     } catch (e) {
       debugPrint('mobile setup bootstrap failed: $e');
     } finally {
       if (mounted) setState(() => _booting = false);
     }
-    if (mounted && !gFFI.serverModel.inputOk) {
-      _openAccessibility();
-      for (var i = 0; i < 120 && mounted; i++) {
-        if (gFFI.serverModel.inputOk) break;
-        await Future.delayed(const Duration(seconds: 1));
-      }
-    }
   }
 
   Future<void> _ensurePassword() async {
-    if (_password.isNotEmpty) return;
-    const key = 'mobile-auto-password';
-    var password = bind.mainGetLocalOption(key: key);
-    if (password.isEmpty) {
-      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-      final rnd = Random.secure();
-      password =
-          List.generate(8, (_) => chars[rnd.nextInt(chars.length)]).join();
+    final localSet =
+        (await bind.mainGetCommon(key: 'local-permanent-password-set')) ==
+            'true';
+    final saved = bind.mainGetLocalOption(key: _kMobileAutoPasswordKey);
+    if (localSet) {
+      // Permanent password already exists: NEVER overwrite, reset, or revoke trusted devices.
+      final curMethod =
+          await bind.mainGetOption(key: kOptionVerificationMethod);
+      if (curMethod != kUsePermanentPassword) {
+        await gFFI.serverModel.setVerificationMethod(kUsePermanentPassword);
+      }
+      if (mounted) {
+        setState(() {
+          _hasPermanentPassword = true;
+          _password = saved;
+        });
+      }
+      return;
     }
+
+    final password = saved.isNotEmpty ? saved : _generateStrongPassword();
     final ok =
         await bind.mainSetPermanentPasswordWithResult(password: password);
     if (!ok) throw StateError('set password failed');
-    await bind.mainSetLocalOption(key: key, value: password);
+    await bind.mainSetLocalOption(
+        key: _kMobileAutoPasswordKey, value: password);
     await gFFI.serverModel.setVerificationMethod(kUsePermanentPassword);
-    if (mounted) setState(() => _password = password);
+    await gFFI.serverModel.setApproveMode('password');
+    if (mounted) {
+      setState(() {
+        _hasPermanentPassword = true;
+        _password = password;
+      });
+    }
+  }
+
+  void _editPassword() {
+    setPasswordDialog(notEmptyCallback: () async {
+      final saved = bind.mainGetLocalOption(key: _kMobileAutoPasswordKey);
+      await gFFI.serverModel.setVerificationMethod(kUsePermanentPassword);
+      await gFFI.serverModel.setApproveMode('password');
+      if (mounted) {
+        setState(() {
+          _hasPermanentPassword = true;
+          _password = saved;
+        });
+      }
+    });
   }
 
   void _openAccessibility() {
@@ -113,10 +153,16 @@ class _MobileSetupPageState extends State<MobileSetupPage>
     if (_preparingCapture) return;
     setState(() => _preparingCapture = true);
     try {
-      if (gFFI.serverModel.isStart) {
-        await gFFI.serverModel.startService();
-      } else {
-        await gFFI.serverModel.startService();
+      await gFFI.serverModel.checkRequestNotificationPermission();
+      await AndroidPermissionManager.request(kRequestIgnoreBatteryOptimizations)
+          .timeout(const Duration(seconds: 12), onTimeout: () => false);
+      await AndroidPermissionManager.request(kRecordAudio)
+          .timeout(const Duration(seconds: 20), onTimeout: () => false);
+      await gFFI.serverModel.startService();
+      if (bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) != 'Y') {
+        await gFFI.serverModel
+            .checkFloatingWindowPermission()
+            .timeout(const Duration(seconds: 10), onTimeout: () => false);
       }
     } catch (e) {
       debugPrint('mobile setup capture failed: $e');
@@ -132,20 +178,21 @@ class _MobileSetupPageState extends State<MobileSetupPage>
   }
 
   Future<void> _finish() async {
-    await bind.setLocalFlutterOption(k: _kMobileSetupDone, v: 'Y');
+    await bind.mainSetLocalOption(key: _kMobileSetupDone, value: 'Y');
+    DecoyGate.suspendAutoLock = false;
     widget.onDone();
   }
 
   bool get _ready =>
       _id.isNotEmpty &&
-      _password.isNotEmpty &&
+      _hasPermanentPassword &&
       gFFI.serverModel.inputOk &&
       gFFI.serverModel.mediaOk;
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('远程协助准备')),
+      appBar: AppBar(title: const Text('PokiPlay 远程设置')),
       body: SafeArea(
         child: AnimatedBuilder(
           animation: gFFI.serverModel,
@@ -153,12 +200,12 @@ class _MobileSetupPageState extends State<MobileSetupPage>
             padding: const EdgeInsets.all(20),
             children: [
               const Text(
-                '只需完成下面两步',
-                style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
+                '远程服务与固定密码',
+                style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
               ),
               const SizedBox(height: 8),
               const Text(
-                '其他权限会自动申请。完成后把 ID 和密码发给电脑端，即可连接这台手机。',
+                '固定密码设置后会持久保存，停止服务或重启软件不会被重置。完成下面两步后即可被电脑端远程连接。',
                 style: TextStyle(fontSize: 14, height: 1.5),
               ),
               const SizedBox(height: 18),
@@ -166,7 +213,7 @@ class _MobileSetupPageState extends State<MobileSetupPage>
                 const LinearProgressIndicator()
               else
                 _stepCard(
-                  title: '1. 开启无障碍',
+                  title: '1. 开启无障碍（PokiPlay 服务）',
                   subtitle: '用于电脑端控制触摸、按键和唤醒屏幕',
                   done: gFFI.serverModel.inputOk,
                   button: '去开启',
@@ -174,7 +221,7 @@ class _MobileSetupPageState extends State<MobileSetupPage>
                 ),
               const SizedBox(height: 12),
               _stepCard(
-                title: '2. 开启屏幕共享',
+                title: '2. 开启屏幕共享服务',
                 subtitle: '在系统弹窗中选择“立即开始”',
                 done: gFFI.serverModel.mediaOk,
                 button: _preparingCapture ? '正在启动…' : '开启共享',
@@ -184,18 +231,12 @@ class _MobileSetupPageState extends State<MobileSetupPage>
               _credentialCard(),
               const SizedBox(height: 20),
               FilledButton(
-                onPressed: _ready ? _finish : null,
+                onPressed: _finish,
                 style: FilledButton.styleFrom(
                   minimumSize: const Size.fromHeight(52),
                 ),
-                child: Text(_ready ? '完成，进入短剧页' : '请先完成上面两步'),
+                child: Text(_ready ? '完成，进入远程主页' : '进入远程主页'),
               ),
-              const SizedBox(height: 10),
-              if (!_ready)
-                TextButton(
-                  onPressed: _finish,
-                  child: const Text('暂时跳过，稍后在设置中调整'),
-                ),
             ],
           ),
         ),
@@ -247,6 +288,9 @@ class _MobileSetupPageState extends State<MobileSetupPage>
   }
 
   Widget _credentialCard() {
+    final pwdDisplay = _password.isNotEmpty
+        ? _password
+        : (_hasPermanentPassword ? '已设置（点右侧修改）' : '准备中…');
     return Card(
       elevation: 0,
       color: Colors.white,
@@ -258,17 +302,30 @@ class _MobileSetupPageState extends State<MobileSetupPage>
         padding: const EdgeInsets.all(16),
         child: Column(
           children: [
-            _row('本机 ID', _id.isEmpty ? '获取中…' : _id, () => _copy(_id)),
+            _row(
+              '本机 ID',
+              _id.isEmpty ? '获取中…' : _id,
+              onCopy: () => _copy(_id),
+            ),
             const Divider(),
-            _row('连接密码', _password.isEmpty ? '生成中…' : _password,
-                () => _copy(_password)),
+            _row(
+              '固定密码',
+              pwdDisplay,
+              onCopy: _password.isNotEmpty ? () => _copy(_password) : null,
+              onEdit: _editPassword,
+            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _row(String label, String value, VoidCallback copy) {
+  Widget _row(
+    String label,
+    String value, {
+    VoidCallback? onCopy,
+    VoidCallback? onEdit,
+  }) {
     return Row(
       children: [
         SizedBox(
@@ -278,14 +335,21 @@ class _MobileSetupPageState extends State<MobileSetupPage>
         Expanded(
           child: Text(
             value,
-            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
           ),
         ),
-        IconButton(
-          onPressed: copy,
-          icon: const Icon(Icons.copy, size: 20),
-          tooltip: '复制',
-        ),
+        if (onEdit != null)
+          IconButton(
+            onPressed: onEdit,
+            icon: const Icon(Icons.edit_outlined, size: 20),
+            tooltip: '修改密码',
+          ),
+        if (onCopy != null)
+          IconButton(
+            onPressed: onCopy,
+            icon: const Icon(Icons.copy, size: 20),
+            tooltip: '复制',
+          ),
       ],
     );
   }

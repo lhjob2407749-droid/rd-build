@@ -504,6 +504,11 @@ class ServerInfo extends StatelessWidget {
 
     final showOneTime = serverModel.approveMode != 'click' &&
         serverModel.verificationMethod != kUsePermanentPassword;
+    final savedPermanent = isAndroid
+        ? bind.mainGetLocalOption(key: 'mobile-auto-password')
+        : '';
+    final isPermanentOnly =
+        serverModel.verificationMethod == kUsePermanentPassword;
     return PaddingCard(
         title: translate('Your Device'),
         child: Column(
@@ -535,30 +540,53 @@ class ServerInfo extends StatelessWidget {
               const Icon(Icons.lock_outline, color: Colors.grey, size: iconSize)
                   .marginOnly(right: iconMarginRight),
               Text(
-                translate('One-time Password'),
+                isPermanentOnly
+                    ? '固定密码'
+                    : translate('One-time Password'),
                 style: textStyleHeading,
               )
             ]),
             Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
               Text(
-                !showOneTime ? '-' : model.serverPasswd.value.text,
+                isPermanentOnly
+                    ? (savedPermanent.isNotEmpty ? savedPermanent : '已设置')
+                    : (!showOneTime ? '-' : model.serverPasswd.value.text),
                 style: textStyleValue,
               ),
-              !showOneTime
-                  ? SizedBox.shrink()
-                  : Row(children: [
+              isPermanentOnly
+                  ? Row(children: [
                       IconButton(
                           visualDensity: VisualDensity.compact,
-                          icon: const Icon(Icons.refresh),
-                          onPressed: () => bind.mainUpdateTemporaryPassword()),
-                      IconButton(
-                          visualDensity: VisualDensity.compact,
-                          icon: Icon(Icons.copy_outlined),
-                          onPressed: () {
-                            copyToClipboard(
-                                model.serverPasswd.value.text.trim());
-                          })
+                          icon: const Icon(Icons.edit_outlined),
+                          onPressed: () => setPasswordDialog(
+                              notEmptyCallback: () async {
+                            await gFFI.serverModel.updatePasswordModel();
+                            gFFI.serverModel.notifyListeners();
+                          })),
+                      if (savedPermanent.isNotEmpty)
+                        IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: Icon(Icons.copy_outlined),
+                            onPressed: () {
+                              copyToClipboard(savedPermanent);
+                            })
                     ])
+                  : (!showOneTime
+                      ? SizedBox.shrink()
+                      : Row(children: [
+                          IconButton(
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(Icons.refresh),
+                              onPressed: () =>
+                                  bind.mainUpdateTemporaryPassword()),
+                          IconButton(
+                              visualDensity: VisualDensity.compact,
+                              icon: Icon(Icons.copy_outlined),
+                              onPressed: () {
+                                copyToClipboard(
+                                    model.serverPasswd.value.text.trim());
+                              })
+                        ]))
             ]).marginOnly(left: 40, bottom: 15),
             ConnectionStateNotification()
           ],
