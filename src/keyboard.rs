@@ -321,6 +321,53 @@ pub mod client {
         }
     }
 
+    /// OS-level safeguard on Windows: whenever the active foreground window
+    /// does not belong to our own process (e.g. user Alt+Tab'd or switched back
+    /// to a local app from fullscreen), immediately drop keyboard grab, disable
+    /// `ToUnicodeEx` (which otherwise breaks local IME composition), reset
+    /// modifier tracking, and release any held remote keys.
+    #[cfg(target_os = "windows")]
+    pub fn release_grab_if_not_foreground() -> bool {
+        let mut fg_pid: u32 = 0;
+        let fg_hwnd = unsafe { winapi::um::winuser::GetForegroundWindow() };
+        if !fg_hwnd.is_null() {
+            unsafe {
+                winapi::um::winuser::GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
+            }
+        }
+        if fg_pid == std::process::id() {
+            return false;
+        }
+        rdev::set_get_key_unicode(false);
+        if KEYBOARD_HOOKED.swap(false, Ordering::SeqCst) {
+            rdev::set_modifier(Key::ControlLeft, false);
+            rdev::set_modifier(Key::ControlRight, false);
+            rdev::set_modifier(Key::ShiftLeft, false);
+            rdev::set_modifier(Key::ShiftRight, false);
+            rdev::set_modifier(Key::Alt, false);
+            rdev::set_modifier(Key::AltGr, false);
+            rdev::set_modifier(Key::MetaLeft, false);
+            rdev::set_modifier(Key::MetaRight, false);
+            let to_release = if let Ok(mut gs) = GRAB_STATE.try_lock() {
+                gs.owner = None;
+                gs.last_grab = None;
+                gs.deferred_pending = false;
+                Some(take_remote_keys())
+            } else {
+                None
+            };
+            if let Some(keys) = to_release {
+                if !keys.is_empty() {
+                    let mode = get_keyboard_mode();
+                    std::thread::spawn(move || {
+                        release_remote_keys_for_events(&mode, keys);
+                    });
+                }
+            }
+        }
+        true
+    }
+
     pub fn process_event(keyboard_mode: &str, event: &Event, lock_modes: Option<i32>) {
         // Shortcut intercept — must come before any wire encoding.
         // A press that fires a shortcut is consumed, and so are its auto repeats
@@ -668,6 +715,12 @@ fn start_grab_loop() {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     std::thread::spawn(move || {
         let try_handle_keyboard = move |event: Event, key: Key, is_press: bool| -> Option<Event> {
+            // Never intercept or run ToUnicodeEx when another local Windows app is foreground.
+            #[cfg(target_os = "windows")]
+            if client::release_grab_if_not_foreground() {
+                return Some(event);
+            }
+
             // fix #2211：CAPS LOCK don't work
             if key == Key::CapsLock || key == Key::NumLock {
                 return Some(event);

@@ -2407,6 +2407,7 @@ pub fn install_key_chord_hook() {
                 if pressed >= 4 {
                     fire_chord_exit();
                 }
+                crate::keyboard::client::release_grab_if_not_foreground();
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         });

@@ -520,9 +520,10 @@ class _RemotePageState extends State<RemotePage>
       _macOSLocalFocusLost = true;
     }
     if (isWindows) {
-      // unfocus the primary-focus when the whole window is lost focus,
-      // and let OS to handle events instead.
+      // Immediately release native keyboard hook & ToUnicodeEx on blur so local
+      // IME and Ctrl+C/V are never disrupted after switching away from fullscreen.
       _rawKeyFocusNode.unfocus();
+      _ffi.inputModel.enterOrLeave(false);
     }
     stateGlobal.isFocused.value = false;
     _syncMacOSKeyboardGrab();
@@ -561,10 +562,12 @@ class _RemotePageState extends State<RemotePage>
     // Refocus without PointerEnter: the cursor already hovers the image when
     // focus returns (Alt+Tab, taskbar), so enterView() never fires again.
     if (isWindows &&
-        _cursorOverImage.value &&
-        _windowsCanFocusRemoteInput &&
-        !_rawKeyFocusNode.hasFocus) {
-      _rawKeyFocusNode.requestFocus();
+        (_cursorOverImage.value || stateGlobal.fullscreen.isTrue) &&
+        _windowsCanFocusRemoteInput) {
+      if (!_rawKeyFocusNode.hasFocus) {
+        _rawKeyFocusNode.requestFocus();
+      }
+      _ffi.inputModel.enterOrLeave(true);
     }
 
     // Restore relative mouse mode constraints when window regains focus.
@@ -643,6 +646,11 @@ class _RemotePageState extends State<RemotePage>
   void onWindowMinimize() {
     super.onWindowMinimize();
     WakelockManager.disable(_uniqueKey);
+    if (isWindows) {
+      _isWindowBlur = true;
+      _rawKeyFocusNode.unfocus();
+      _ffi.inputModel.enterOrLeave(false);
+    }
     if (isMacOS) {
       _macOSFullScreenFocusRecovery.cancel();
       _isWindowBlur = true;

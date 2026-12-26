@@ -4228,7 +4228,7 @@ List<String> getPrinterNames() {
   }
 }
 
-const String kAppDisplayName = 'hotplot';
+const String kAppDisplayName = 'PokiPlay';
 
 String get appName => kAppDisplayName;
 

@@ -628,9 +628,13 @@ class _DesktopTabState extends State<DesktopTab>
                         final elapsed = current - _lastClickTime;
                         _lastClickTime = current;
                         if (elapsed < bind.getDoubleClickTime()) {
-                          // onDoubleTap
-                          toggleMaximize(isMainWindow)
-                              .then((value) => stateGlobal.setMaximized(value));
+                          // onDoubleTap: in remote desktop window, maximize directly enters true fullscreen
+                          if (tabType == DesktopTabType.remoteScreen) {
+                            stateGlobal.setFullscreen(!stateGlobal.fullscreen.value);
+                          } else {
+                            toggleMaximize(isMainWindow)
+                                .then((value) => stateGlobal.setMaximized(value));
+                          }
                         }
                       }
                     : (isIncomingHomePage ? () {} : null), // Keep tap recognizer for Windows touch.
@@ -846,6 +850,10 @@ class WindowActionPanelState extends State<WindowActionPanel> {
   }
 
   void _toggleMaximize() {
+    if (widget.tabController.tabType == DesktopTabType.remoteScreen) {
+      stateGlobal.setFullscreen(!stateGlobal.fullscreen.value);
+      return;
+    }
     toggleMaximize(widget.isMainWindow).then((maximize) {
       // update state for sub window, wc.unmaximize/maximize() will not invoke onWindowMaximize/Unmaximize
       stateGlobal.setMaximized(maximize);

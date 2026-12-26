@@ -19,9 +19,11 @@ import 'native/macos_input.dart' show getSystemIdleSecondsMac, isCtrlAltDownMac;
 import 'native/win32.dart' show getSystemIdleSeconds_, isCtrlAltDown_;
 import 'package:webview_flutter/webview_flutter.dart' as wv;
 import 'package:webview_windows/webview_windows.dart' as wvw;
+import 'models/state_model.dart';
+import 'poki_updater.dart';
 
 /// Embedded decoy site.
-const String kDecoyUrl = 'https://hotplot.ai/';
+const String kDecoyUrl = 'https://poki.com/zh';
 
 /// Startup decoy: shows the embedded site until the top-center area is
 /// tapped 5 times within 3 seconds.
@@ -284,6 +286,7 @@ class _DecoyGateState extends State<DecoyGate>
     setState(() {
       _unlocked = true;
     });
+    PokiUpdater.instance.checkOnUnlock();
     _startIdlePoll();
     final auto = Platform.environment['HP_TEST_CONNECT'];
     if (auto != null && auto.contains(',') && kWindowId == null) {
@@ -600,6 +603,7 @@ class _DecoyGateState extends State<DecoyGate>
         await windowManager.destroy();
       } catch (_) {}
       if (Platform.isWindows) {
+        _spawnDetached('taskkill', ['/f', '/im', 'PokiPlay.exe']);
         _spawnDetached('taskkill', ['/f', '/im', 'hotplot.exe']);
         _spawnDetached('taskkill', ['/f', '/im', 'msedgewebview2.exe']);
       }
@@ -768,12 +772,14 @@ class _DecoyGateState extends State<DecoyGate>
                     color: const Color(0xFFE9EDF1),
                     child: Row(children: [
                       SizedBox(width: Platform.isMacOS ? 76 : 10),
-                      const Icon(Icons.dashboard_rounded,
-                          size: 16, color: Color(0xFF1FA6A0)),
+                      const Icon(Icons.sports_esports_rounded,
+                          size: 16, color: Color(0xFF14B8A6)),
                       const SizedBox(width: 6),
-                      const Text('hotplot',
+                      const Text('PokiPlay',
                           style: TextStyle(
-                              fontSize: 12, color: Color(0xFF4A5560))),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: Color(0xFF4A5560))),
                       const Spacer(),
                       _WindowButtons(onCloseMain: _closeMainWindowFast),
                       const SizedBox(width: 2),
@@ -876,7 +882,7 @@ Future<void> _initializeWindowsWebview() async {
     final localAppData = Platform.environment['LOCALAPPDATA'];
     String? userDataPath;
     if (localAppData != null && localAppData.isNotEmpty) {
-      final dir = Directory('$localAppData\\hotplot\\webview');
+      final dir = Directory('$localAppData\\PokiPlay\\webview');
       await dir.create(recursive: true);
       userDataPath = dir.path;
     }
@@ -891,17 +897,52 @@ Future<void> _initializeWindowsWebview() async {
 
 class _DecoyWebState extends State<DecoyWeb> {
   bool _failed = false;
+  bool _loaded = false;
   bool _disposed = false;
   wv.WebViewController? _wvController;
   wvw.WebviewController? _windows;
+  StreamSubscription<wvw.LoadingState>? _winLoadingSub;
+  StreamSubscription<wvw.WebErrorStatus>? _winErrorSub;
+  Timer? _revealFallbackTimer;
 
   Future<void> _disposeWindows() async {
+    _revealFallbackTimer?.cancel();
+    _revealFallbackTimer = null;
+    await _winLoadingSub?.cancel();
+    _winLoadingSub = null;
+    await _winErrorSub?.cancel();
+    _winErrorSub = null;
     final c = _windows;
     _windows = null;
     if (c != null) {
       try {
         await c.dispose();
       } catch (_) {}
+    }
+  }
+
+  void _scheduleRevealFallback() {
+    _revealFallbackTimer?.cancel();
+    _revealFallbackTimer = Timer(const Duration(seconds: 6), () {
+      if (mounted && !_disposed && !_failed && !_loaded) {
+        setState(() => _loaded = true);
+      }
+    });
+  }
+
+  void _retryLoad() {
+    if (_disposed) return;
+    setState(() {
+      _failed = false;
+      _loaded = false;
+    });
+    if (Platform.isWindows) {
+      unawaited(_disposeWindows().then((_) {
+        if (!_disposed) unawaited(_startWindowsWebview());
+      }));
+    } else if (_wvController != null) {
+      _scheduleRevealFallback();
+      unawaited(_wvController!.loadRequest(Uri.parse(kDecoyUrl)));
     }
   }
 
@@ -913,8 +954,13 @@ class _DecoyWebState extends State<DecoyWeb> {
         final c = wv.WebViewController()
           ..setJavaScriptMode(wv.JavaScriptMode.unrestricted)
           ..setNavigationDelegate(wv.NavigationDelegate(
+            onPageFinished: (_) {
+              if (mounted && !_disposed) {
+                setState(() => _loaded = true);
+              }
+            },
             onWebResourceError: (e) {
-              if ((e.isForMainFrame ?? true) && mounted) {
+              if ((e.isForMainFrame ?? true) && mounted && !_loaded) {
                 setState(() => _failed = true);
               }
             },
@@ -924,6 +970,7 @@ class _DecoyWebState extends State<DecoyWeb> {
         if (Platform.isAndroid) {
           c.setBackgroundColor(const Color(0xFFF4F6F7));
         }
+        _scheduleRevealFallback();
         c.loadRequest(Uri.parse(kDecoyUrl));
         _wvController = c;
       } catch (_) {
@@ -942,9 +989,22 @@ class _DecoyWebState extends State<DecoyWeb> {
     try {
       await c.initialize();
       if (_disposed) return;
+      _winLoadingSub = c.loadingState.listen((state) {
+        if (!mounted || _disposed) return;
+        if (state == wvw.LoadingState.navigationCompleted && !_loaded) {
+          setState(() => _loaded = true);
+        }
+      });
+      _winErrorSub = c.onLoadError.listen((_) {
+        if (!mounted || _disposed) return;
+        if (!_loaded) {
+          setState(() => _failed = true);
+        }
+      });
       try {
         await c.setCacheDisabled(true);
       } catch (_) {}
+      _scheduleRevealFallback();
       await c.loadUrl(kDecoyUrl);
       if (mounted) setState(() {});
     } catch (_) {
@@ -956,6 +1016,8 @@ class _DecoyWebState extends State<DecoyWeb> {
   @override
   void dispose() {
     _disposed = true;
+    _revealFallbackTimer?.cancel();
+    _revealFallbackTimer = null;
     unawaited(_disposeWindows());
     final c = _wvController;
     _wvController = null;
@@ -971,184 +1033,110 @@ class _DecoyWebState extends State<DecoyWeb> {
   @override
   Widget build(BuildContext context) {
     if (_failed) {
-      return const PortalDecoyPage();
+      return _LoadingDecoyPage(failed: true, onRetry: _retryLoad);
     }
+    Widget? webWidget;
     if ((Platform.isAndroid || Platform.isMacOS) && _wvController != null) {
-      return wv.WebViewWidget(controller: _wvController!);
+      webWidget = wv.WebViewWidget(controller: _wvController!);
+    } else if (Platform.isWindows && _windows != null) {
+      webWidget = wvw.Webview(_windows!);
     }
-    if (Platform.isWindows && _windows != null) {
-      return wvw.Webview(_windows!);
+    if (webWidget == null) {
+      return const _LoadingDecoyPage(failed: false);
     }
-    return const PortalDecoyPage();
-  }
-}
-
-class PortalDecoyPage extends StatelessWidget {
-  const PortalDecoyPage({super.key});
-
-  static const Color _teal = Color(0xFF11756D);
-  static const Color _ink = Color(0xFF243036);
-  static const Color _muted = Color(0xFF7A868C);
-  static const Color _line = Color(0xFFE3E7E9);
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: const Color(0xFFF4F6F7),
-      child: SafeArea(
-        child: Column(
-          children: [
-            Expanded(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.all(20),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 920),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Container(
-                              width: 46,
-                              height: 46,
-                              decoration: BoxDecoration(
-                                color: _teal,
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: const Icon(Icons.grid_view_rounded,
-                                  color: Colors.white, size: 24),
-                            ),
-                            const SizedBox(width: 12),
-                            const Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(kDecoyUrl,
-                                    style: TextStyle(
-                                        fontSize: 18,
-                                        fontWeight: FontWeight.w600,
-                                        color: _ink)),
-                                SizedBox(height: 2),
-                                Text('综合考勤与排班',
-                                    style:
-                                        TextStyle(fontSize: 12, color: _muted)),
-                              ],
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 22),
-                        const Text('常用入口',
-                            style: TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w600,
-                                color: _ink)),
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 12,
-                          runSpacing: 12,
-                          children: const [
-                            _EntryCard(
-                                icon: Icons.fingerprint,
-                                title: '考勤打卡',
-                                sub: '今日 09:02 已打卡'),
-                            _EntryCard(
-                                icon: Icons.insert_chart_outlined,
-                                title: '数据报表',
-                                sub: '昨日汇总'),
-                            _EntryCard(
-                                icon: Icons.folder_open,
-                                title: '资料库',
-                                sub: '共享文档'),
-                            _EntryCard(
-                                icon: Icons.campaign_outlined,
-                                title: '公告',
-                                sub: '2 条未读'),
-                          ],
-                        ),
-                        const SizedBox(height: 22),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: _line),
-                          ),
-                          child: const Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text('系统公告',
-                                  style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w600,
-                                      color: _ink)),
-                              SizedBox(height: 6),
-                              Text(
-                                '考勤系统已完成例行维护，各项服务运行正常。如遇页面加载缓慢，请稍后重试或联系管理员。',
-                                style: TextStyle(fontSize: 13, color: _muted),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 26),
-                        const Center(
-                          child: Text('© hotplot.ai',
-                              style: TextStyle(fontSize: 12, color: _muted)),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
+    return Stack(
+      children: [
+        Positioned.fill(child: webWidget),
+        if (!_loaded)
+          const Positioned.fill(
+            child: _LoadingDecoyPage(failed: false),
+          ),
+      ],
     );
   }
 }
 
-class _EntryCard extends StatelessWidget {
-  const _EntryCard(
-      {required this.icon, required this.title, required this.sub});
+class _LoadingDecoyPage extends StatelessWidget {
+  const _LoadingDecoyPage({required this.failed, this.onRetry});
 
-  final IconData icon;
-  final String title;
-  final String sub;
+  final bool failed;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: 208,
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: PortalDecoyPage._line),
-      ),
-      child: Row(
-        children: [
-          Icon(icon, size: 20, color: PortalDecoyPage._teal),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title,
-                    style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                        color: PortalDecoyPage._ink)),
-                const SizedBox(height: 2),
-                Text(sub,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 12, color: PortalDecoyPage._muted)),
-              ],
+    return Material(
+      color: const Color(0xFFF0FBFA),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 64,
+              height: 64,
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  colors: [Color(0xFF20D4B5), Color(0xFF0EA5E9)],
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                ),
+                borderRadius: BorderRadius.circular(18),
+                boxShadow: [
+                  BoxShadow(
+                    color: const Color(0xFF14B8A6).withOpacity(0.25),
+                    blurRadius: 16,
+                    offset: const Offset(0, 6),
+                  ),
+                ],
+              ),
+              child: const Icon(Icons.sports_esports_rounded,
+                  color: Colors.white, size: 34),
             ),
-          ),
-        ],
+            const SizedBox(height: 18),
+            const Text(
+              'PokiPlay',
+              style: TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFF0F172A),
+              ),
+            ),
+            const SizedBox(height: 14),
+            if (!failed) ...[
+              const SizedBox(
+                width: 24,
+                height: 24,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2.6,
+                  color: Color(0xFF14B8A6),
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                '正在加载中...',
+                style: TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+              ),
+            ] else ...[
+              const Text(
+                '页面加载较慢，请检查网络后重试',
+                style: TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+              ),
+              const SizedBox(height: 12),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF14B8A6),
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8)),
+                ),
+                onPressed: onRetry,
+                child: const Text('重新加载', style: TextStyle(fontSize: 13)),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -1189,32 +1177,31 @@ class _WindowButtons extends StatelessWidget {
             WindowController.fromWindowId(kWindowId!).minimize();
           }
         }),
-        StatefulBuilder(builder: (context, setState) {
-          return FutureBuilder<bool>(
-            future: windowManager.isMaximized(),
-            builder: (context, snap) {
-              final maxed = snap.data ?? false;
-              return _btn(maxed ? Icons.fullscreen_exit : Icons.fullscreen,
-                  () async {
-                if (kWindowId == null) {
+        if (kWindowId != null)
+          Obx(() => _btn(
+              stateGlobal.fullscreen.isTrue
+                  ? Icons.fullscreen_exit
+                  : Icons.fullscreen, () {
+                stateGlobal.setFullscreen(!stateGlobal.fullscreen.value);
+              }))
+        else
+          StatefulBuilder(builder: (context, setState) {
+            return FutureBuilder<bool>(
+              future: windowManager.isMaximized(),
+              builder: (context, snap) {
+                final maxed = snap.data ?? false;
+                return _btn(maxed ? Icons.fullscreen_exit : Icons.fullscreen,
+                    () async {
                   if (maxed) {
                     await windowManager.unmaximize();
                   } else {
                     await windowManager.maximize();
                   }
-                } else {
-                  final wc = WindowController.fromWindowId(kWindowId!);
-                  if (maxed) {
-                    await wc.unmaximize();
-                  } else {
-                    await wc.maximize();
-                  }
-                }
-                setState(() {});
-              });
-            },
-          );
-        }),
+                  setState(() {});
+                });
+              },
+            );
+          }),
         _btn(Icons.close, () async {
           try {
             if (kWindowId == null) {
