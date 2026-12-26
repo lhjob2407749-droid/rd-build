@@ -785,7 +785,23 @@ class _DecoyGateState extends State<DecoyGate>
                   ),
                 ),
               ),
-              if (!_unlocked)
+              if (Platform.isWindows && !widget.closeWindowOnExit)
+                Positioned.fill(
+                  child: Offstage(
+                    offstage: _unlocked,
+                    child: IgnorePointer(
+                      ignoring: _unlocked,
+                      child: ColoredBox(
+                        color: const Color(0xFFF4F6F7),
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 30),
+                          child: DecoyWeb(hidden: _unlocked),
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              else if (!_unlocked)
                 Positioned.fill(
                   child: ColoredBox(
                     color: const Color(0xFFF4F6F7),
@@ -897,7 +913,12 @@ class _DecoyGateState extends State<DecoyGate>
 /// Embeds the decoy site; falls back to a bundled local page when the
 /// webview cannot be created or the site fails to load.
 class DecoyWeb extends StatefulWidget {
-  const DecoyWeb({super.key});
+  const DecoyWeb({super.key, this.hidden = false});
+
+  /// On Windows main window, keeps WebView2 alive while unlocked (suspended
+  /// silently in the background) so emergency relock shows the loaded page
+  /// instantaneously without reloading.
+  final bool hidden;
 
   @override
   State<DecoyWeb> createState() => _DecoyWebState();
@@ -943,11 +964,47 @@ class _DecoyWebState extends State<DecoyWeb> {
   bool _failed = false;
   bool _loaded = false;
   bool _disposed = false;
+  bool _winSuspended = false;
   wv.WebViewController? _wvController;
   wvw.WebviewController? _windows;
   StreamSubscription<wvw.LoadingState>? _winLoadingSub;
   StreamSubscription<wvw.WebErrorStatus>? _winErrorSub;
   Timer? _revealFallbackTimer;
+
+  Future<void> _syncWindowsVisibility() async {
+    if (!Platform.isWindows || _disposed) return;
+    final c = _windows;
+    if (c == null || !c.value.isInitialized) return;
+    if (widget.hidden) {
+      if (_winSuspended) return;
+      _winSuspended = true;
+      try {
+        await c.executeScript(
+            "document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.muted=true;}catch(e){}});");
+      } catch (_) {}
+      try {
+        await c.suspend();
+      } catch (_) {}
+    } else {
+      if (!_winSuspended) return;
+      _winSuspended = false;
+      try {
+        await c.resume();
+      } catch (_) {}
+      try {
+        await c.executeScript(
+            "document.querySelectorAll('video,audio').forEach(function(m){try{m.muted=false;}catch(e){}});");
+      } catch (_) {}
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant DecoyWeb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (Platform.isWindows && oldWidget.hidden != widget.hidden) {
+      unawaited(_syncWindowsVisibility());
+    }
+  }
 
   Future<void> _disposeWindows() async {
     _revealFallbackTimer?.cancel();
@@ -1050,6 +1107,9 @@ class _DecoyWebState extends State<DecoyWeb> {
       } catch (_) {}
       _scheduleRevealFallback();
       await c.loadUrl(kDecoyUrl);
+      if (widget.hidden) {
+        unawaited(_syncWindowsVisibility());
+      }
       if (mounted) setState(() {});
     } catch (_) {
       if (mounted) setState(() => _failed = true);

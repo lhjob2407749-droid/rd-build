@@ -8,8 +8,8 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 /// PokiPlay version metadata (bump both when publishing an update).
-const String kPokiAppVersion = '1.0.3';
-const int kPokiBuildNumber = 103;
+const String kPokiAppVersion = '1.0.4';
+const int kPokiBuildNumber = 104;
 
 /// Self-hosted manifest on Singapore VPS.
 const String kPokiUpdateManifestUrl = 'https://cdn.kuu669.life/pkg/version.json';
