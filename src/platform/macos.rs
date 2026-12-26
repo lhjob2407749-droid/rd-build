@@ -2285,7 +2285,17 @@ fn hotplot_now_ms() -> u64 {
 }
 
 fn hotplot_is_unlocked() -> bool {
-    hotplot_evt_file(&format!("hotplot_unlocked_{}", std::process::id())).exists()
+    let prefix = format!("hotplot_unlocked_{}", std::process::id());
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name == prefix || name.starts_with(&format!("{}_", prefix)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn hotplot_fire_chord() {

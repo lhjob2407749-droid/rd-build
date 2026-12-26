@@ -99,9 +99,14 @@ class _DecoyGateState extends State<DecoyGate>
   final FocusNode _kbdFocus = FocusNode();
   MethodChannel? _macNativeChannel;
 
+  String get _unlockMarkerName {
+    final suffix = kWindowId == null ? 'main' : 'w$kWindowId';
+    return 'hotplot_unlocked_${pid}_$suffix';
+  }
+
   void _syncUnlockedMarker(bool unlocked) {
     if (!(Platform.isWindows || Platform.isMacOS) || _tmpPath.isEmpty) return;
-    final f = File('$_tmpPath/hotplot_unlocked_$pid');
+    final f = File('$_tmpPath/$_unlockMarkerName');
     try {
       if (unlocked) {
         f.writeAsStringSync('1');
@@ -127,13 +132,16 @@ class _DecoyGateState extends State<DecoyGate>
   void _onHotZoneTap() {
     if (_unlocked) return;
     if (isDesktop) {
-      if (!_unlockShortcutDown) return;
-      _unlock();
-      return;
+      if (!_unlockShortcutDown) {
+        _taps = 0;
+        _timer?.cancel();
+        return;
+      }
     }
     _taps++;
     _timer?.cancel();
     if (_taps >= 5) {
+      _taps = 0;
       _unlock();
       return;
     }
@@ -235,7 +243,7 @@ class _DecoyGateState extends State<DecoyGate>
       _idleTimer?.cancel();
     }
     _macNativeChannel?.setMethodCallHandler(null);
-    if (kWindowId == null) _syncUnlockedMarker(false);
+    _syncUnlockedMarker(false);
     if (kWindowId == null && _mainGate == this) _mainGate = null;
     _kbdFocus.dispose();
     super.dispose();
@@ -283,6 +291,7 @@ class _DecoyGateState extends State<DecoyGate>
       }
     }
     _syncUnlockedMarker(true);
+    _exitInProgress = false;
     setState(() {
       _unlocked = true;
     });
@@ -306,7 +315,7 @@ class _DecoyGateState extends State<DecoyGate>
     _wtsStartMs = _signalStartMs;
     _chordStartMs = _signalStartMs;
     _signalPoll = Timer.periodic(
-        const Duration(milliseconds: 250), (_) => _checkSignals());
+        const Duration(milliseconds: 100), (_) => _checkSignals());
   }
 
   Future<void> _checkSignals() async {
@@ -369,9 +378,15 @@ class _DecoyGateState extends State<DecoyGate>
         final stamp = int.tryParse((await chord.readAsString()).trim()) ?? 0;
         if (stamp > _chordStartMs) {
           _chordStartMs = stamp;
-          if (_unlocked || widget.closeWindowOnExit || _hasRemoteTab()) {
-            _dbg('CHORDFILE fire');
-            _exitSession();
+          var hasSubWin = false;
+          if (kWindowId == null) {
+            try {
+              hasSubWin = (await DesktopMultiWindow.getAllSubWindowIds()).isNotEmpty;
+            } catch (_) {}
+          }
+          if (_unlocked || widget.closeWindowOnExit || _hasRemoteTab() || hasSubWin) {
+            _dbg('CHORDFILE fire sub=$hasSubWin');
+            _exitSession(quit: false, fromChord: true);
             if (isDesktop && kWindowId == null) {
               _minimizeWindow();
             }
@@ -503,7 +518,11 @@ class _DecoyGateState extends State<DecoyGate>
     if (!_unlocked || _minimizeHandled) return;
     _minimizeHandled = true;
     _dbg('MINIMIZE exit');
-    _exitIfSession();
+    if (widget.closeWindowOnExit || widget.chordExit || _hasRemoteTab()) {
+      _exitSession(quit: false, fromChord: true);
+    } else {
+      _lock();
+    }
   }
 
   @override
@@ -553,7 +572,7 @@ class _DecoyGateState extends State<DecoyGate>
         _chordFired = true;
         if (_unlocked || widget.closeWindowOnExit || _hasRemoteTab()) {
           _dbg('CHORD fired down=${_down.length}');
-          _exitSession(quit: false);
+          _exitSession(quit: false, fromChord: true);
           if (isDesktop && kWindowId == null) {
             _minimizeWindow();
           }
@@ -612,13 +631,22 @@ class _DecoyGateState extends State<DecoyGate>
     }));
   }
 
-  void _exitSession({bool quit = false}) async {
-    _dbg('EXITSESSION quit=$quit closeWin=${widget.closeWindowOnExit}');
+  bool _exitInProgress = false;
+
+  void _exitSession({bool quit = false, bool fromChord = false}) async {
+    if (_exitInProgress) return;
+    _exitInProgress = true;
+    _dbg('EXITSESSION quit=$quit fromChord=$fromChord closeWin=${widget.closeWindowOnExit}');
+    if (stateGlobal.fullscreen.isTrue) {
+      try {
+        stateGlobal.setFullscreen(false);
+      } catch (_) {}
+    }
     _lock();
-    // Only secondary session windows notify the main window via hotplot_relock.
-    // Writing it from the main window causes _startRelockPoll() to force-show
-    // the hidden/minimized main window and create a flashing animation loop.
-    if (widget.closeWindowOnExit || kWindowId != null) {
+    // Only secondary session windows notify the main window when closed manually.
+    // On boss-key chord exit (fromChord), keep main window locked & minimized
+    // in the background so it never pops over the user's local desktop app.
+    if ((widget.closeWindowOnExit || kWindowId != null) && !fromChord) {
       try {
         final path = _tmpPath.isNotEmpty
             ? _tmpPath
@@ -631,19 +659,26 @@ class _DecoyGateState extends State<DecoyGate>
       try {
         closeConnection();
       } catch (_) {}
-      await Future.delayed(const Duration(milliseconds: 150));
-      try {
-        await DesktopMultiWindow.invokeMethod(kWindowMainId, 'hotplot_show');
-      } catch (_) {}
+      await Future.delayed(const Duration(milliseconds: 120));
+      if (!fromChord) {
+        try {
+          await DesktopMultiWindow.invokeMethod(kWindowMainId, 'hotplot_show');
+        } catch (_) {}
+      }
       for (var attempt = 0; attempt < 3; attempt++) {
         try {
           final wc = WindowController.fromWindowId(kWindowId!);
           await wc.setPreventClose(false);
           await wc.close();
+          break;
         } catch (_) {}
-        await Future.delayed(const Duration(milliseconds: 250));
+        await Future.delayed(const Duration(milliseconds: 180));
       }
-      exit(0);
+      // On Windows desktop_multi_window shares the main OS process; do not call exit(0).
+      if (!Platform.isWindows) {
+        exit(0);
+      }
+      return;
     }
 
     // main window: close every secondary window (session/file/port-forward)
@@ -702,6 +737,7 @@ class _DecoyGateState extends State<DecoyGate>
       } catch (_) {}
       exit(0);
     }
+    _exitInProgress = false;
   }
 
   @override
@@ -781,8 +817,8 @@ class _DecoyGateState extends State<DecoyGate>
                               fontWeight: FontWeight.w500,
                               color: Color(0xFF4A5560))),
                       const Spacer(),
-                      _WindowButtons(onCloseMain: _closeMainWindowFast),
-                      const SizedBox(width: 2),
+                      if (!Platform.isMacOS)
+                        _WindowButtons(onCloseMain: _closeMainWindowFast),
                     ]),
                   ),
                 ),
@@ -790,7 +826,7 @@ class _DecoyGateState extends State<DecoyGate>
                   (Platform.isWindows || Platform.isLinux || Platform.isMacOS))
                 Positioned(
                   left: 0,
-                  right: 120,
+                  right: Platform.isMacOS ? 0 : 138,
                   top: 0,
                   height: 30,
                   child: GestureDetector(
@@ -824,12 +860,6 @@ class _DecoyGateState extends State<DecoyGate>
                       } catch (_) {}
                     },
                   ),
-                ),
-              if (_unlocked && widget.closeWindowOnExit)
-                Positioned(
-                  top: 1,
-                  right: 2,
-                  child: _WindowButtons(onCloseMain: _closeMainWindowFast),
                 ),
               if (!_unlocked)
                 Positioned(
@@ -1142,33 +1172,108 @@ class _LoadingDecoyPage extends StatelessWidget {
   }
 }
 
+class _NativeCaptionBtn extends StatefulWidget {
+  const _NativeCaptionBtn({
+    required this.kind,
+    required this.onTap,
+    this.isClose = false,
+  });
+
+  final String kind; // 'min', 'max', 'restore', 'close'
+  final VoidCallback onTap;
+  final bool isClose;
+
+  @override
+  State<_NativeCaptionBtn> createState() => _NativeCaptionBtnState();
+}
+
+class _NativeCaptionBtnState extends State<_NativeCaptionBtn> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final bg = _hovered
+        ? (widget.isClose ? const Color(0xFFE81123) : const Color(0xFFD6DBE0))
+        : Colors.transparent;
+    final fg =
+        (_hovered && widget.isClose) ? Colors.white : const Color(0xFF1A1A1A);
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: Container(
+          width: 46,
+          height: 30,
+          color: bg,
+          alignment: Alignment.center,
+          child: CustomPaint(
+            size: const Size(10, 10),
+            painter: _CaptionGlyphPainter(kind: widget.kind, color: fg),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CaptionGlyphPainter extends CustomPainter {
+  const _CaptionGlyphPainter({required this.kind, required this.color});
+
+  final String kind;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final p = Paint()
+      ..color = color
+      ..strokeWidth = 1.0
+      ..style = PaintingStyle.stroke
+      ..isAntiAlias = false;
+
+    if (kind == 'min') {
+      final y = (size.height / 2).floorToDouble() + 0.5;
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), p);
+    } else if (kind == 'max') {
+      canvas.drawRect(
+          Rect.fromLTWH(0.5, 0.5, size.width - 1, size.height - 1), p);
+    } else if (kind == 'restore') {
+      // Standard Windows restore glyph: front 8x8 box + back 2px offset top/right L
+      canvas.drawRect(const Rect.fromLTWH(0.5, 2.5, 7, 7), p);
+      canvas.drawLine(const Offset(2.5, 0.5), const Offset(9.5, 0.5), p);
+      canvas.drawLine(const Offset(9.5, 0.5), const Offset(9.5, 7.5), p);
+      canvas.drawLine(const Offset(2.5, 0.5), const Offset(2.5, 2.5), p);
+      canvas.drawLine(const Offset(7.5, 7.5), const Offset(9.5, 7.5), p);
+    } else if (kind == 'close') {
+      final aa = Paint()
+        ..color = color
+        ..strokeWidth = 1.15
+        ..style = PaintingStyle.stroke
+        ..isAntiAlias = true;
+      canvas.drawLine(const Offset(0.5, 0.5),
+          Offset(size.width - 0.5, size.height - 0.5), aa);
+      canvas.drawLine(Offset(size.width - 0.5, 0.5),
+          Offset(0.5, size.height - 0.5), aa);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _CaptionGlyphPainter old) =>
+      old.kind != kind || old.color != color;
+}
+
 class _WindowButtons extends StatelessWidget {
   const _WindowButtons({this.onCloseMain});
 
   final VoidCallback? onCloseMain;
 
-  Widget _btn(IconData icon, VoidCallback onTap) {
-    return InkWell(
-      onTap: onTap,
-      child: Container(
-        width: 34,
-        height: 30,
-        alignment: Alignment.center,
-        child: Icon(icon, size: 16, color: Colors.white),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: const Color(0xCC23282E),
-      elevation: 1,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        _btn(Icons.remove, () {
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      _NativeCaptionBtn(
+        kind: 'min',
+        onTap: () {
           if (Platform.isMacOS && kWindowId == null) {
             const MethodChannel('hotplot/native').invokeMethod('silentHide');
           } else if (kWindowId == null) {
@@ -1176,33 +1281,39 @@ class _WindowButtons extends StatelessWidget {
           } else {
             WindowController.fromWindowId(kWindowId!).minimize();
           }
-        }),
-        if (kWindowId != null)
-          Obx(() => _btn(
-              stateGlobal.fullscreen.isTrue
-                  ? Icons.fullscreen_exit
-                  : Icons.fullscreen, () {
+        },
+      ),
+      if (kWindowId != null)
+        Obx(() => _NativeCaptionBtn(
+              kind: stateGlobal.fullscreen.isTrue ? 'restore' : 'max',
+              onTap: () {
                 stateGlobal.setFullscreen(!stateGlobal.fullscreen.value);
-              }))
-        else
-          StatefulBuilder(builder: (context, setState) {
-            return FutureBuilder<bool>(
-              future: windowManager.isMaximized(),
-              builder: (context, snap) {
-                final maxed = snap.data ?? false;
-                return _btn(maxed ? Icons.fullscreen_exit : Icons.fullscreen,
-                    () async {
+              },
+            ))
+      else
+        StatefulBuilder(builder: (context, setState) {
+          return FutureBuilder<bool>(
+            future: windowManager.isMaximized(),
+            builder: (context, snap) {
+              final maxed = snap.data ?? false;
+              return _NativeCaptionBtn(
+                kind: maxed ? 'restore' : 'max',
+                onTap: () async {
                   if (maxed) {
                     await windowManager.unmaximize();
                   } else {
                     await windowManager.maximize();
                   }
                   setState(() {});
-                });
-              },
-            );
-          }),
-        _btn(Icons.close, () async {
+                },
+              );
+            },
+          );
+        }),
+      _NativeCaptionBtn(
+        kind: 'close',
+        isClose: true,
+        onTap: () async {
           try {
             if (kWindowId == null) {
               onCloseMain?.call();
@@ -1223,8 +1334,8 @@ class _WindowButtons extends StatelessWidget {
               await wc.close();
             }
           } catch (_) {}
-        }),
-      ]),
-    );
+        },
+      ),
+    ]);
   }
 }

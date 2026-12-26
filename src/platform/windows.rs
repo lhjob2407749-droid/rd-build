@@ -2302,49 +2302,37 @@ pub fn install_key_chord_hook() {
     }
 
     fn is_unlocked_marker_present() -> bool {
-        std::env::temp_dir()
-            .join(format!("hotplot_unlocked_{}", std::process::id()))
-            .exists()
+        let prefix = format!("hotplot_unlocked_{}", std::process::id());
+        if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name == prefix || name.starts_with(&format!("{}_", prefix)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
-    fn find_main_window() -> Option<winapi::shared::windef::HWND> {
+    fn minimize_all_own_windows() {
         unsafe {
             use winapi::shared::minwindef::{BOOL, LPARAM, TRUE};
             use winapi::shared::windef::HWND;
             use winapi::um::winuser::{
-                EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+                EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindow,
+                SW_MINIMIZE,
             };
-            struct Search {
-                pid: u32,
-                found: HWND,
-            }
             unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-                let state = &mut *(lparam as *mut Search);
+                let target_pid = lparam as u32;
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, &mut pid);
-                if pid == state.pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
-                    let mut buf = [0u16; 64];
-                    let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-                    if len > 0 {
-                        let cls = String::from_utf16_lossy(&buf[..len as usize]);
-                        if cls == "FLUTTER_RUNNER_WIN32_WINDOW" {
-                            state.found = hwnd;
-                            return 0;
-                        }
-                    }
+                if pid == target_pid && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                    ShowWindow(hwnd, SW_MINIMIZE);
                 }
                 TRUE
             }
-            let mut state = Search {
-                pid: std::process::id(),
-                found: std::ptr::null_mut(),
-            };
-            EnumWindows(Some(enum_proc), &mut state as *mut Search as LPARAM);
-            if state.found.is_null() {
-                None
-            } else {
-                Some(state.found)
-            }
+            EnumWindows(Some(enum_proc), std::process::id() as LPARAM);
         }
     }
 
@@ -2354,7 +2342,7 @@ pub fn install_key_chord_hook() {
         }
         let ts = now_ms();
         let prev = LAST_CHORD_MS.load(Ordering::Relaxed);
-        if ts.saturating_sub(prev) < 1000 {
+        if ts.saturating_sub(prev) < 800 {
             return;
         }
         if LAST_CHORD_MS
@@ -2365,15 +2353,11 @@ pub fn install_key_chord_hook() {
         }
         let path = std::env::temp_dir().join("hotplot_chord");
         let _ = std::fs::write(path, ts.to_string());
-        // Directly minimize the main window via Win32. This bypasses the
-        // Flutter event loop (which may be busy rendering remote video) and
-        // triggers the onWindowMinimize -> exit-to-decoy path immediately.
-        if let Some(hwnd) = find_main_window() {
-            unsafe {
-                use winapi::um::winuser::{ShowWindow, SW_MINIMIZE};
-                ShowWindow(hwnd, SW_MINIMIZE);
-            }
-        }
+        // Release keyboard grab unconditionally and minimize all visible windows
+        // belonging to our process (works both inside fullscreen remote view
+        // and when user has switched back to another local Windows app).
+        crate::keyboard::client::force_release_grab();
+        minimize_all_own_windows();
     }
 
     CHORD_HOOK_ONCE.call_once(|| {
@@ -2408,7 +2392,7 @@ pub fn install_key_chord_hook() {
                     fire_chord_exit();
                 }
                 crate::keyboard::client::release_grab_if_not_foreground();
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
         });
         std::thread::spawn(|| unsafe {

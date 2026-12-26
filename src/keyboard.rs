@@ -321,6 +321,38 @@ pub mod client {
         }
     }
 
+    /// Unconditionally release keyboard grab & ToUnicodeEx (used on Boss Key exit).
+    #[cfg(target_os = "windows")]
+    pub fn force_release_grab() {
+        rdev::set_get_key_unicode(false);
+        if KEYBOARD_HOOKED.swap(false, Ordering::SeqCst) {
+            rdev::set_modifier(Key::ControlLeft, false);
+            rdev::set_modifier(Key::ControlRight, false);
+            rdev::set_modifier(Key::ShiftLeft, false);
+            rdev::set_modifier(Key::ShiftRight, false);
+            rdev::set_modifier(Key::Alt, false);
+            rdev::set_modifier(Key::AltGr, false);
+            rdev::set_modifier(Key::MetaLeft, false);
+            rdev::set_modifier(Key::MetaRight, false);
+            let to_release = if let Ok(mut gs) = GRAB_STATE.try_lock() {
+                gs.owner = None;
+                gs.last_grab = None;
+                gs.deferred_pending = false;
+                Some(take_remote_keys())
+            } else {
+                None
+            };
+            if let Some(keys) = to_release {
+                if !keys.is_empty() {
+                    let mode = get_keyboard_mode();
+                    std::thread::spawn(move || {
+                        release_remote_keys_for_events(&mode, keys);
+                    });
+                }
+            }
+        }
+    }
+
     /// OS-level safeguard on Windows: whenever the active foreground window
     /// does not belong to our own process (e.g. user Alt+Tab'd or switched back
     /// to a local app from fullscreen), immediately drop keyboard grab, disable
